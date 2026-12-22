@@ -32,6 +32,8 @@ enum Keyboard {
     static let sogou = "com.sogou.inputmethod.sogou.pinyin"
     static let english = sogou + ":en"
     static let remember = ":remember"
+    /// Leaves the current input source alone.
+    static let keep = ":keep"
     static func value(_ source: TISInputSource, _ key: CFString) -> AnyObject? {
         guard let ptr = TISGetInputSourceProperty(source, key) else { return nil }
         return Unmanaged<AnyObject>.fromOpaque(ptr).takeUnretainedValue()
@@ -55,7 +57,7 @@ enum Keyboard {
     }
     static func select(_ rule: String) {
         let target = rule == english ? sogou : rule
-        guard !target.isEmpty, current() != target, let input = source(target) else { return }
+        guard !target.isEmpty, !target.hasPrefix(":"), current() != target, let input = source(target) else { return }
         TISSelectInputSource(input)
     }
 }
@@ -119,23 +121,32 @@ final class InputManager: NSObject {
     var memory = UserDefaults.standard.dictionary(forKey: "AppInputMemory") as? [String:String] ?? [:]
     var watching = false
     var enabled: Bool { defaults.bool(forKey: "AutoInputEnabled") }
+    /// Used for every app without its own enabled rule.
+    var fallback: String { defaults.string(forKey: "InputDefaultChoice") ?? Keyboard.keep }
+    func setFallback(_ choice: String) {
+        guard choice != fallback else { return }
+        defaults.set(choice, forKey: "InputDefaultChoice")
+        configure()
+    }
     func configure() {
         let center = NSWorkspace.shared.notificationCenter
-        let needed = enabled && rules.values.contains { $0["on"] == "1" }
+        let needed = enabled && (fallback != Keyboard.keep || rules.values.contains { $0["on"] == "1" && $0["choice"] != Keyboard.keep })
         if watching { center.removeObserver(self) }
         watching = needed
         if needed {
             center.addObserver(self, selector: #selector(activated), name: NSWorkspace.didActivateApplicationNotification, object: nil)
-            if rules.values.contains(where: { $0["on"] == "1" && $0["choice"] == Keyboard.remember }) {
+            if fallback == Keyboard.remember || rules.values.contains(where: { $0["on"] == "1" && $0["choice"] == Keyboard.remember }) {
                 center.addObserver(self, selector: #selector(deactivated), name: NSWorkspace.didDeactivateApplicationNotification, object: nil)
             }
         }
     }
     func rule(_ note: Notification) -> (String,String)? {
         guard let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication,
-              let id = app.bundleIdentifier, let row = rules[id], row["on"] == "1",
-              let choice = row["choice"] else { return nil }
-        return (id, choice)
+              let id = app.bundleIdentifier else { return nil }
+        if let row = rules[id], row["on"] == "1" { return row["choice"].map { (id, $0) } }
+        // Opening Minimix itself should not change the input source.
+        guard fallback != Keyboard.keep, id != Bundle.main.bundleIdentifier else { return nil }
+        return (id, fallback)
     }
     @objc func activated(_ note: Notification) {
         guard let (id, choice) = rule(note) else { return }
@@ -188,9 +199,10 @@ final class InputEditor: NSViewController, NSTableViewDataSource, NSTableViewDel
     let only = NSButton(checkboxWithTitle: "仅显示已启用", target: nil, action: nil)
     let count = NSTextField(labelWithString: "")
     let empty = NSTextField(labelWithString: "正在读取应用…")
+    let fallback = NSPopUpButton(frame: .zero, pullsDown: false)
     var apps: [InputApp] = []
     var visible: [InputApp] = []
-    var options = [(Keyboard.remember,"自动记忆")]
+    var options = [(String,String)]()
     var additional: [(String,String)] = []
     init(_ manager: InputManager) {
         self.manager = manager
@@ -240,21 +252,44 @@ final class InputEditor: NSViewController, NSTableViewDataSource, NSTableViewDel
         table.dataSource = self
         let scroll = NSScrollView()
         scroll.hasVerticalScroller = true
-        scroll.backgroundColor = AppStyle.surface
+        // The classic scroll bar and the corner above it are opaque.
+        scroll.scrollerStyle = .overlay
+        scroll.autohidesScrollers = true
+        table.cornerView = nil
+        scroll.drawsBackground = false
         scroll.borderType = .noBorder
         scroll.wantsLayer = true
-        scroll.layer?.cornerRadius = 10
+        scroll.layer?.cornerRadius = 15
         scroll.layer?.masksToBounds = true
         scroll.documentView = table
-        put(scroll, NSRect(x:26,y:60,width:628,height:365), [.width,.height])
+        // The same translucent card as on the other pages.
+        let box = NSBox()
+        box.boxType = .custom
+        box.titlePosition = .noTitle
+        box.cornerRadius = 15
+        box.borderWidth = 1
+        box.borderColor = .separatorColor
+        box.fillColor = AppStyle.surface
+        put(box, NSRect(x:26,y:60,width:628,height:325), [.width,.height])
+        put(scroll, NSRect(x:26,y:60,width:628,height:325), [.width,.height])
+        let common = NSTextField(labelWithString:"全局默认")
+        put(common, NSRect(x:26,y:399,width:64,height:18), [.minYMargin])
+        let hint = NSTextField(labelWithString:"用于下方未启用的应用")
+        hint.textColor = .secondaryLabelColor
+        hint.font = .systemFont(ofSize:12)
+        put(hint, NSRect(x:320,y:399,width:334,height:18), [.width,.minYMargin])
+        fallback.target = self
+        fallback.action = #selector(chooseFallback(_:))
+        fallback.setAccessibilityLabel("全局默认输入法")
+        put(fallback, NSRect(x:92,y:395,width:216,height:26), [.minYMargin])
         table.sizeToFit()
         empty.alignment = .center
         empty.textColor = .secondaryLabelColor
         put(empty, NSRect(x:22,y:240,width:636,height:24), [.width,.minYMargin,.maxYMargin])
-        let note = NSTextField(labelWithString:"仅在进入已勾选的应用时切换。更改自动保存。")
+        let note = NSTextField(labelWithString:"已启用的应用使用各自的规则，其他应用使用全局默认。更改自动保存。")
         note.textColor = .secondaryLabelColor
         note.font = .systemFont(ofSize:12)
-        put(note, NSRect(x:26,y:21,width:448,height:18), [.width])
+        put(note, NSRect(x:26,y:21,width:628,height:18), [.width])
         let toggle = NSSwitch()
         toggle.target = self
         toggle.action = #selector(changeEnabled(_:))
@@ -262,7 +297,7 @@ final class InputEditor: NSViewController, NSTableViewDataSource, NSTableViewDel
         toggle.setAccessibilityLabel("自动切换输入法")
         put(toggle, NSRect(x:602,y:485,width:52,height:26), [.minXMargin,.minYMargin])
         if !manager.enabled {
-            for element in [search,only,scroll,note] as [NSView] { element.isHidden = true }
+            for element in [search,only,box,scroll,note,common,hint,fallback] as [NSView] { element.isHidden = true }
             let keyboard = NSImageView()
             keyboard.image = NSImage(systemSymbolName:"keyboard",accessibilityDescription:nil)
             keyboard.symbolConfiguration = .init(pointSize:40, weight:.regular)
@@ -281,6 +316,7 @@ final class InputEditor: NSViewController, NSTableViewDataSource, NSTableViewDel
             return
         }
         loadSources()
+        fillFallback()
         DispatchQueue.global(qos:.userInitiated).async { [weak self] in
             let apps = InputApp.scan()
             DispatchQueue.main.async { [weak self] in
@@ -292,11 +328,11 @@ final class InputEditor: NSViewController, NSTableViewDataSource, NSTableViewDel
     required init?(coder: NSCoder) { fatalError() }
     @objc func changeEnabled(_ sender: NSSwitch) {
         if manager.save(manager.rules,active:sender.state == .on) {
-            appDelegate.controller?.display(1)
+            appDelegate.controller?.display(.input)
         } else { sender.state = manager.enabled ? .on : .off }
     }
     func loadSources() {
-        options = [(Keyboard.remember,"自动记忆")]
+        options = [(Keyboard.keep,"不切换"), (Keyboard.remember,"自动记忆")]
         additional = []
         var seen = Set<String>()
         let active = Set(Keyboard.sources().map(Keyboard.id))
@@ -375,28 +411,40 @@ final class InputEditor: NSViewController, NSTableViewDataSource, NSTableViewDel
             cell = box
         default:
             let pop = reused as? NSPopUpButton ?? NSPopUpButton(frame:.zero,pullsDown:false)
-            pop.removeAllItems()
             pop.tag = row
             pop.isEnabled = on
             pop.target = self
             pop.action = #selector(choose(_:))
-            let choice = rule?["choice"] ?? Keyboard.remember
-            for (id,name) in options {
-                let item = NSMenuItem(title:name,action:nil,keyEquivalent:"")
-                item.representedObject = id
-                pop.menu?.addItem(item)
-            }
-            if let i = options.firstIndex(where: { $0.0 == choice }) { pop.selectItem(at:i) }
-            else { pop.addItem(withTitle:"输入源不可用"); pop.selectItem(at:pop.numberOfItems-1) }
-            if !additional.isEmpty {
-                pop.menu?.addItem(.separator())
-                pop.addItem(withTitle:"添加系统输入源…")
-                pop.lastItem?.representedObject = ":add"
-            }
+            fill(pop, options, rule?["choice"] ?? Keyboard.remember)
             cell = pop
         }
         cell.identifier = key
         return cell
+    }
+    private func fill(_ pop: NSPopUpButton, _ options: [(String,String)], _ choice: String) {
+        pop.removeAllItems()
+        for (id,name) in options {
+            let item = NSMenuItem(title:name,action:nil,keyEquivalent:"")
+            item.representedObject = id
+            pop.menu?.addItem(item)
+        }
+        if let i = options.firstIndex(where: { $0.0 == choice }) { pop.selectItem(at:i) }
+        else { pop.addItem(withTitle:"输入源不可用"); pop.selectItem(at:pop.numberOfItems-1) }
+        if !additional.isEmpty {
+            pop.menu?.addItem(.separator())
+            pop.addItem(withTitle:"添加系统输入源…")
+            pop.lastItem?.representedObject = ":add"
+        }
+    }
+    private func fillFallback() {
+        // Sogou's English mode is stored per application, so it cannot be a default for all of them.
+        let common = options.filter { $0.0 != Keyboard.english }.map { $0.0 == Keyboard.sogou ? ($0.0,"搜狗输入法") : $0 }
+        fill(fallback, common, manager.fallback)
+    }
+    @objc func chooseFallback(_ sender:NSPopUpButton) {
+        defer { fillFallback(); filter() }
+        guard let choice = picked(sender) else { return }
+        manager.setFallback(choice)
     }
     @objc func check(_ sender:NSButton) {
         let app = visible[sender.tag]
@@ -410,7 +458,14 @@ final class InputEditor: NSViewController, NSTableViewDataSource, NSTableViewDel
     @objc func choose(_ sender:NSPopUpButton) {
         let app = visible[sender.tag]
         defer { filter() }
-        guard var choice = sender.selectedItem?.representedObject as? String else { return }
+        guard let choice = picked(sender) else { return }
+        var rules = manager.rules
+        rules[app.id]?["choice"] = choice
+        _ = manager.save(rules,active:true)
+    }
+    /// The chosen input source, after adding it to macOS when needed. nil if nothing was chosen.
+    private func picked(_ sender:NSPopUpButton) -> String? {
+        guard var choice = sender.selectedItem?.representedObject as? String else { return nil }
         if choice == ":add" {
             let prompt = NSAlert()
             prompt.messageText = "添加系统输入源"
@@ -421,18 +476,17 @@ final class InputEditor: NSViewController, NSTableViewDataSource, NSTableViewDel
             prompt.accessoryView = list
             prompt.addButton(withTitle:"添加")
             prompt.addButton(withTitle:"取消")
-            guard prompt.runModal() == .alertFirstButtonReturn, list.indexOfSelectedItem >= 0 else { return }
+            guard prompt.runModal() == .alertFirstButtonReturn, list.indexOfSelectedItem >= 0 else { return nil }
             choice = additional[list.indexOfSelectedItem].0
             guard let source = Keyboard.source(choice,all:true), TISEnableInputSource(source) == noErr else {
                 let error = NSAlert()
                 error.messageText = "请在系统设置的键盘输入源中添加该输入法，然后重新打开设置页。"
                 error.runModal()
-                return
+                return nil
             }
             loadSources()
+            fillFallback()
         }
-        var rules = manager.rules
-        rules[app.id]?["choice"] = choice
-        _ = manager.save(rules,active:true)
+        return choice
     }
 }

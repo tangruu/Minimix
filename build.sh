@@ -4,14 +4,8 @@ cd "$(dirname "$0")"
 app=build/Minimix.app
 icons=build/AppIcon.iconset
 
-# Version is the build date plus that day's build count, for example 2026.12.21.3.
-# The count is kept in build/ and only advances after a build passes its checks.
-today=$(date +%Y.%-m.%-d)
-counter=build/last-version
-last=$(cat "$counter" 2>/dev/null || true)
-count=1
-if [[ "$last" == "$today".* ]]; then count=$((${last##*.} + 1)); fi
-version="$today.$count"
+# The version number is set in Resources/Info.plist. Each build also carries its build time.
+built=$(date +%Y%m%d.%H%M)
 
 mkdir -p "$icons" "$app/Contents/MacOS" "$app/Contents/Resources"
 for size in 16 32 128 256 512; do
@@ -19,17 +13,16 @@ for size in 16 32 128 256 512; do
     sips -z "$((size*2))" "$((size*2))" Resources/AppIcon.png --out "$icons/icon_${size}x${size}@2x.png" >/dev/null
 done
 iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
-swiftc -O -module-name Minimix Sources/*.swift -o "$app/Contents/MacOS/Minimix"
+# Without a target the app would only open on the macOS version it was built on.
+swiftc -O -target "$(uname -m)-apple-macos14.0" -module-name Minimix Sources/*.swift -o "$app/Contents/MacOS/Minimix"
 cp Resources/Info.plist "$app/Contents/"
-plutil -replace CFBundleShortVersionString -string "$version" "$app/Contents/Info.plist"
-plutil -replace CFBundleVersion -string "$version" "$app/Contents/Info.plist"
+plutil -replace CFBundleVersion -string "$built" "$app/Contents/Info.plist"
 codesign --force --sign - "$app"
 codesign --verify --strict "$app"
 # Notify Finder when rebuilding an existing bundle in place.
 touch "$app"
 "$app/Contents/MacOS/Minimix" --check
-echo "$version" > "$counter"
-echo "已构建 Minimix $version"
+echo "已构建 Minimix，构建时间 $built"
 
 # An ordinary open can reactivate a previous process with the same bundle ID.
 swift - "$PWD/$app" <<'SWIFT'

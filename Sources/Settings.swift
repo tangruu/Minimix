@@ -15,28 +15,44 @@ enum AppStyle {
         return NSColor.windowBackgroundColor.blended(withFraction: dark ? 0.09 : 0.12, of:.systemGray)?
             .blended(withFraction:dark ? 0.018 : 0.022,of:.systemTeal) ?? .windowBackgroundColor
     }
+    /// Cards on the translucent menu background, a little more solid than `surface`.
+    static let card = NSColor(name:nil) { appearance in
+        let dark = appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua
+        return (dark ? NSColor.systemGray : NSColor.controlBackgroundColor).withAlphaComponent(dark ? 0.24 : 0.55)
+    }
+    /// Percent of color over the blurred main window background, from 0 (most see-through) to 100 (solid).
+    static var windowOpacity: Int {
+        get { min(100,max(0,prefs.object(forKey:"WindowOpacity") as? Int ?? 40)) }
+        set { if newValue != windowOpacity { prefs.set(newValue,forKey:"WindowOpacity") } }
+    }
+    /// Added on top in the sidebar.
+    static let sidebarTint: CGFloat = 0.22
+    static let sidebar = NSColor(name:nil) { $0.isDark ? NSColor(white:0.32,alpha:1) : NSColor(white:0.99,alpha:1) }
     static let surface = NSColor(name:nil) { appearance in
         let dark = appearance.bestMatch(from:[.darkAqua,.aqua]) == .darkAqua
         return (dark ? NSColor.systemGray : NSColor.controlBackgroundColor).withAlphaComponent(dark ? 0.16 : 0.38)
     }
 }
 
-private final class SidePanel: NSView {
-    override func draw(_ dirtyRect: NSRect) {
-        AppStyle.canvas.setFill()
-        bounds.fill()
-        AppStyle.surface.setFill()
-        bounds.fill()
+/// An even tint over the blurred window background, so text stays readable on any desktop picture.
+/// With 减少透明度 switched on the system stops blurring and the tint becomes solid.
+private final class TintView: NSView {
+    private let color: NSColor
+    private let alpha: (_ dark: Bool) -> CGFloat
+    private var observer: NSObjectProtocol?
+    init(_ frame: NSRect, _ color: NSColor, _ alpha: @escaping (_ dark: Bool) -> CGFloat) {
+        (self.color, self.alpha) = (color, alpha)
+        super.init(frame:frame)
+        observer = NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,object:nil,queue:.main) { [weak self] _ in
+            self?.needsDisplay = true
+            appDelegate.controller?.general?.syncOpacity()
+        }
     }
-    override func viewDidChangeEffectiveAppearance() {
-        super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
-    }
-}
-
-private final class CanvasView: NSView {
+    required init?(coder: NSCoder) { fatalError() }
+    deinit { if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) } }
     override func draw(_ dirtyRect: NSRect) {
-        AppStyle.canvas.setFill()
+        let solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        color.withAlphaComponent(solid ? 1 : alpha(effectiveAppearance.isDark)).setFill()
         bounds.fill()
     }
     override func viewDidChangeEffectiveAppearance() {
@@ -47,7 +63,9 @@ private final class CanvasView: NSView {
 
 final class AppDelegate: NSObject, NSApplicationDelegate {
     var controller: MainWindowController?
+    var about: AboutWindow?
 
+    func applicationWillTerminate(_ notification: Notification) { SingleInstance.release() }
     func applicationDidFinishLaunching(_ notification: Notification) {
         guard !CommandLine.arguments.contains("--background") && !CommandLine.arguments.contains("--measure") else { return }
         let event = NSAppleEventManager.shared().currentAppleEvent
@@ -90,14 +108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return true
     }
     @objc func showAbout() {
-        let link = "https://github.com/tangruu/Minimix"
-        let centered = NSMutableParagraphStyle()
-        centered.alignment = .center
-        let credits = NSAttributedString(string:"github.com/tangruu/Minimix",attributes:[
-            .link:URL(string:link)!, .font:NSFont.systemFont(ofSize:NSFont.smallSystemFontSize), .paragraphStyle:centered
-        ])
-        // Both bundle version keys hold the same value, so hide the repeated one.
-        NSApp.orderFrontStandardAboutPanel(options:[.credits:credits, .version:""])
+        if about == nil { about = AboutWindow() }
+        about?.makeKeyAndOrderFront(nil)
     }
     @objc func closeKeyWindow() {
         (NSApp.keyWindow ?? controller?.window)?.performClose(nil)
@@ -118,25 +130,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 private final class SidebarRow: NSTableRowView {
     override func drawSelection(in dirtyRect: NSRect) {
-        NSColor.selectedContentBackgroundColor.setFill()
+        (isEmphasized ? NSColor.selectedContentBackgroundColor : NSColor.labelColor.withAlphaComponent(0.15)).setFill()
         NSBezierPath(roundedRect:bounds.insetBy(dx:4,dy:1),xRadius:7,yRadius:7).fill()
     }
-    override var interiorBackgroundStyle: NSView.BackgroundStyle { isSelected ? .emphasized : .normal }
+    override var interiorBackgroundStyle: NSView.BackgroundStyle { isSelected && isEmphasized ? .emphasized : .normal }
+    override var isEmphasized: Bool { didSet { needsDisplay = true } }
+}
+
+/// The icon is one drawn image. AppKit restyles a cell's own image and text views when the window loses focus, which used to
+/// wash the selected icon out, so neither is registered with the cell.
+private final class SidebarCell: NSTableCellView {
+    private let name: NSTextField
+    init(_ title: String, _ symbol: String, _ color: NSColor) {
+        name = NSTextField(labelWithString:title)
+        super.init(frame:NSRect(x:0,y:0,width:162,height:34))
+        let icon = NSImageView(frame:NSRect(x:6,y:8,width:22,height:22))
+        icon.image = NSImage(size:NSSize(width:22,height:22),flipped:false) { area in
+            let tile = NSBezierPath(roundedRect:area.insetBy(dx:0.5,dy:0.5),xRadius:5,yRadius:5)
+            color.setFill()
+            tile.fill()
+            // Keeps a tile apart from a selection in the same color.
+            NSColor.white.withAlphaComponent(0.4).setStroke()
+            tile.stroke()
+            if let glyph = NSImage.symbol(symbol,13,.medium,.white) {
+                glyph.draw(in:NSRect(x:(22-glyph.size.width)/2,y:(22-glyph.size.height)/2,width:glyph.size.width,height:glyph.size.height))
+            }
+            return true
+        }
+        name.frame = NSRect(x:36,y:9,width:120,height:20)
+        addSubview(icon)
+        addSubview(name)
+        setAccessibilityLabel(title)
+    }
+    required init?(coder: NSCoder) { fatalError() }
+    override var backgroundStyle: NSView.BackgroundStyle {
+        didSet { name.textColor = backgroundStyle == .emphasized ? .alternateSelectedControlTextColor : .labelColor }
+    }
 }
 
 final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableViewDelegate, NSTableViewDataSource {
     // AppKit can retain a closed window during transitions. Never retain a
     // hidden window ourselves or allocate a second frame while it is available.
     private static weak var spareFrame: NSWindow?
+    private static let fullHeight: CGFloat = 690, minHeight: CGFloat = 640
     let sidebar = NSTableView()
-    let detail: NSView = CanvasView()
+    let detail = NSView()
+    /// Redrawn while the opacity slider moves.
+    private(set) weak var tint: NSView?
     var editor: InputEditor?
     var general: GeneralView?
-    let pages = [("通用设置","gearshape"),("自动切换输入法","keyboard")]
+    var menuBar: MenuBarView?
+    var power: PowerView?
+    var dashboard: DashboardView?
+    var features: FeaturesView?
+    var devices: DevicesView?
+    enum Page: Int, CaseIterable { case dashboard, general, menuBar, input, power, devices, features }
+    let pages = [("仪表盘","gauge.with.dots.needle.50percent"),("通用设置","gearshape"),("菜单栏设置","menubar.rectangle"),
+                 ("自动切换输入法","keyboard"),("电源与功耗","bolt"),("外接设备","cable.connector"),("功能管理","square.grid.2x2")]
+    func select(_ page:Page) { sidebar.selectRowIndexes(IndexSet(integer:page.rawValue),byExtendingSelection:false) }
     init() {
         let win = Self.spareFrame ?? NSWindow(contentRect:NSRect(x:0,y:0,width:870,height:604),
-                           styleMask:[.titled,.closable,.miniaturizable,.resizable],backing:.buffered,defer:false)
-        let previousSize = win.contentLayoutRect.size
+                           styleMask:[.titled,.closable,.miniaturizable,.resizable,.fullSizeContentView],backing:.buffered,defer:false)
         let reuse = Self.spareFrame != nil
         Self.spareFrame = nil
         win.isReleasedWhenClosed = false
@@ -144,16 +198,37 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         win.title = "Minimix"
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
-        win.backgroundColor = AppStyle.canvas
+        win.isOpaque = false
+        win.backgroundColor = .clear
         win.titlebarSeparatorStyle = .none
-        win.contentMinSize = NSSize(width:780,height:600)
-        if !reuse { win.center() }
-        win.contentView = NSView(frame:NSRect(x:0,y:0,width:870,height:604))
-        win.setContentSize(NSSize(width:870,height:604))
+        // The background reaches under the title bar, the pages start below it.
+        let bar = win.frame.height-win.contentLayoutRect.height, previousSize = win.contentLayoutRect.size
+        func fit(_ size:NSSize) { win.setContentSize(NSSize(width:size.width,height:size.height+bar)) }
+        win.contentMinSize = NSSize(width:780,height:Self.minHeight+bar)
+        let blur = NSVisualEffectView(frame:NSRect(x:0,y:0,width:870,height:604+bar))
+        // The thinnest system material. The tint above it sets how much shows through.
+        blur.material = .fullScreenUI
+        blur.blendingMode = .behindWindow
+        // Stay translucent when another window has the focus.
+        blur.state = .active
+        win.contentView = blur
+        fit(NSSize(width:870,height:604))
         win.delegate = self
-        let root = win.contentView!
-        root.wantsLayer = true
-        let side = SidePanel(frame:NSRect(x:0,y:0,width:190,height:604))
+        let tint = TintView(blur.bounds,AppStyle.canvas) { dark in
+            // White text needs a little shade even at 0%.
+            let least: CGFloat = dark ? 0.2 : 0
+            return least+(1-least)*CGFloat(AppStyle.windowOpacity)/100
+        }
+        self.tint = tint
+        tint.autoresizingMask = [.width,.height]
+        blur.addSubview(tint)
+        let sideTint = TintView(NSRect(x:0,y:0,width:190,height:blur.bounds.height),AppStyle.sidebar) { AppStyle.sidebarTint*($0 ? 0.75 : 1) }
+        sideTint.autoresizingMask = [.height]
+        blur.addSubview(sideTint)
+        let root = NSView(frame:NSRect(x:0,y:0,width:870,height:604))
+        root.autoresizingMask = [.width,.height]
+        blur.addSubview(root)
+        let side = NSView(frame:NSRect(x:0,y:0,width:190,height:604))
         side.autoresizingMask = [.height]
         root.addSubview(side)
         let logo = NSImageView(frame:NSRect(x:55,y:502,width:80,height:80))
@@ -166,6 +241,14 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         brand.frame = NSRect(x:0,y:474,width:190,height:22)
         brand.autoresizingMask = [.minYMargin]
         side.addSubview(brand)
+        // Set once in Resources/Info.plist.
+        let version = NSTextField(labelWithString:"版本 "+AboutWindow.version)
+        version.font = .systemFont(ofSize:11)
+        version.textColor = .secondaryLabelColor
+        version.alignment = .center
+        version.frame = NSRect(x:0,y:457,width:190,height:16)
+        version.autoresizingMask = [.minYMargin]
+        side.addSubview(version)
         let scroll = NSScrollView(frame:NSRect(x:4,y:16,width:182,height:420))
         scroll.autoresizingMask = [.height]
         scroll.drawsBackground = false
@@ -180,10 +263,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         sidebar.addTableColumn(column)
         scroll.documentView = sidebar
         side.addSubview(scroll)
-        let line = NSBox(frame:NSRect(x:189,y:0,width:1,height:604))
+        let line = NSBox(frame:NSRect(x:189,y:0,width:1,height:blur.bounds.height))
         line.boxType = .separator
         line.autoresizingMask = [.height]
-        root.addSubview(line)
+        blur.addSubview(line)
         detail.frame = NSRect(x:190,y:0,width:680,height:604)
         detail.autoresizingMask = [.width,.height]
         root.addSubview(detail)
@@ -191,42 +274,53 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         sidebar.dataSource = self
         sidebar.reloadData()
         sidebar.selectRowIndexes(IndexSet(integer:0),byExtendingSelection:false)
-        if general == nil { display(0) }
-        if reuse { win.setContentSize(previousSize) }
+        if dashboard == nil { display(.dashboard) }
+        if reuse { fit(previousSize) } else {
+            // Tall enough for the whole power page, unless the screen is smaller.
+            let room = ((win.screen ?? .main)?.visibleFrame ?? win.frame).height-bar
+            fit(NSSize(width:870,height:max(Self.minHeight,min(Self.fullHeight,room))))
+            win.center()
+        }
     }
     required init?(coder:NSCoder) { fatalError() }
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { SidebarRow() }
     func numberOfRows(in tableView:NSTableView) -> Int { pages.count }
     func tableView(_ tableView:NSTableView, viewFor column:NSTableColumn?, row:Int) -> NSView? {
-        let cell = NSTableCellView(frame:NSRect(x:0,y:0,width:162,height:34))
-        let symbol = NSImageView(frame:NSRect(x:6,y:8,width:22,height:22))
-        symbol.image = NSImage(systemSymbolName:pages[row].1,accessibilityDescription:nil)
-        symbol.symbolConfiguration = .init(pointSize:13,weight:.medium)
-        symbol.contentTintColor = .white
-        symbol.wantsLayer = true
-        symbol.layer?.backgroundColor = (row == 0 ? NSColor.systemBlue : NSColor.systemTeal).cgColor
-        symbol.layer?.cornerRadius = 5
-        let name = NSTextField(labelWithString:pages[row].0)
-        name.frame = NSRect(x:36,y:9,width:120,height:20)
-        cell.addSubview(symbol)
-        cell.imageView = symbol
-        cell.addSubview(name)
-        cell.textField = name
-        return cell
+        SidebarCell(pages[row].0,pages[row].1,[NSColor.systemIndigo,.systemGray,.systemBlue,.systemTeal,.systemGreen,.systemPink,.systemOrange][row])
     }
     func tableViewSelectionDidChange(_ notification:Notification) {
-        if sidebar.selectedRow >= 0 { display(sidebar.selectedRow) }
+        if let page = Page(rawValue:sidebar.selectedRow) { display(page) }
     }
-    func display(_ page:Int) {
+    func display(_ page:Page) {
         detail.subviews.forEach { $0.removeFromSuperview() }
-        general = nil
-        editor = nil
+        (general, menuBar, editor, power, dashboard, features, devices) = (nil, nil, nil, nil, nil, nil, nil)
         let view: NSView
-        if page == 0 {
+        switch page {
+        case .dashboard:
+            let pane = DashboardView()
+            dashboard = pane
+            view = pane
+        case .menuBar:
+            let pane = MenuBarView()
+            menuBar = pane
+            view = pane
+        case .general:
             let pane = GeneralView()
             general = pane
             view = pane
-        } else {
+        case .power:
+            let pane = PowerView()
+            power = pane
+            view = pane
+        case .devices:
+            let pane = DevicesView()
+            devices = pane
+            view = pane
+        case .features:
+            let pane = FeaturesView()
+            features = pane
+            view = pane
+        case .input:
             let pane = InputEditor(inputManager)
             editor = pane
             view = pane.view
@@ -236,8 +330,11 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         detail.addSubview(view)
         window?.recalculateKeyViewLoop()
     }
-    func syncClock() { general?.syncClock() }
-    func windowDidBecomeKey(_ notification: Notification) { general?.syncLogin() }
+    func syncClock() { menuBar?.sync() }
+    func windowDidBecomeKey(_ notification: Notification) {
+        general?.syncLogin()
+        power?.refresh()
+    }
     func windowShouldClose(_ sender:NSWindow) -> Bool {
         var behavior = prefs.integer(forKey:"CloseBehavior")
         if behavior == 2 {
@@ -272,105 +369,88 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
 }
 
 final class GeneralView: NSView {
-    let login = NSSwitch()
-    let source = NSPopUpButton()
-    let preview = NSTextField(labelWithString:"")
-    var switches = [Setting:NSSwitch]()
-    var dependents = [NSControl]()
+    let login = NSButton(checkboxWithTitle:"开机后自动启动",target:nil,action:nil)
+    let opacity = NSSlider(value:0,minValue:0,maxValue:100,target:nil,action:nil)
+    private let percent = NSTextField(labelWithString:"")
+    private weak var opacityLabel: NSTextField?
     init() {
         super.init(frame:NSRect(x:0,y:0,width:680,height:604))
-        func label(_ title:String,_ x:CGFloat,_ y:CGFloat,_ width:CGFloat,_ size:CGFloat = 13,_ weight:NSFont.Weight = .regular) -> NSTextField {
-            let field = NSTextField(labelWithString:title)
-            field.font = .systemFont(ofSize:size,weight:weight)
-            field.frame = NSRect(x:x,y:y,width:width,height:size+7)
-            field.autoresizingMask = [.minYMargin]
-            addSubview(field)
-            return field
-        }
-        _ = label("通用设置",26,553,250,20,.semibold)
-        var top:CGFloat = 535
-        func group(_ title:String,_ symbol:String,_ rows:[(String,NSControl)]) {
-            let icon = NSImageView(frame:NSRect(x:26,y:top-19,width:18,height:18))
-            icon.image = NSImage(systemSymbolName:symbol,accessibilityDescription:nil)
-            icon.contentTintColor = .secondaryLabelColor
-            icon.autoresizingMask = [.minYMargin]
-            addSubview(icon)
-            _ = label(title,50,top-20,320,13,.semibold)
-            top -= 26
-            let height = CGFloat(rows.count)*32 + 4
-            let box = NSBox(frame:NSRect(x:26,y:top-height,width:628,height:height))
-            box.boxType = .custom
-            box.cornerRadius = 14
-            box.borderColor = .separatorColor
-            box.fillColor = AppStyle.surface
-            box.borderWidth = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1 : 0
-            box.autoresizingMask = [.width,.minYMargin]
-            addSubview(box)
-            for (i,row) in rows.enumerated() {
-                let mid = top - 18 - CGFloat(i)*32
-                let control = row.1
-                let field = label(row.0,42,mid-10,194)
-                if control === source || [Setting.date,.weekday,.seconds,.fullDay].contains(where: { switches[$0] === control }) {
-                    dependents.append(field)
-                    dependents.append(control)
-                }
-                control.setAccessibilityLabel(row.0)
-                let w:CGFloat = control is NSSwitch ? 52 : (control === source ? 255 : 142)
-                control.frame = NSRect(x:638-w,y:mid-13,width:w,height:26)
-                if let popup = control as? NSPopUpButton {
-                    popup.alignment = .right
-                    popup.lineBreakMode = .byTruncatingTail
-                }
-                control.autoresizingMask = [.minXMargin,.minYMargin]
-                addSubview(control)
-                if i > 0 {
-                    let line = NSBox(frame:NSRect(x:42,y:mid+16,width:596,height:1))
-                    line.boxType = .separator
-                    line.autoresizingMask = [.width,.minYMargin]
-                    addSubview(line)
-                }
-            }
-            top -= height+12
-        }
-        func toggle(_ key:Setting) -> NSSwitch {
-            let control = NSSwitch()
-            control.state = key.enabled ? .on : .off
+        let title = NSTextField(labelWithString:"通用设置")
+        title.font = .systemFont(ofSize:20,weight:.semibold)
+        title.frame = NSRect(x:26,y:553,width:200,height:27)
+        title.autoresizingMask = [.minYMargin]
+        addSubview(title)
+        func popup(_ titles:[String],_ key:String,_ action:Selector) -> NSPopUpButton {
+            let control = NSPopUpButton()
+            control.addItems(withTitles:titles)
+            control.selectItem(at:min(titles.count-1,max(0,prefs.integer(forKey:key))))
             control.target = self
-            control.action = #selector(changed(_:))
-            switches[key] = control
+            control.action = action
             return control
         }
         login.target = self
         login.action = #selector(changeLogin)
-        let close = NSPopUpButton()
-        close.addItems(withTitles:["后台运行","退出程序","每次询问"])
-        close.selectItem(at:prefs.integer(forKey:"CloseBehavior"))
-        close.target = self
-        close.action = #selector(changeClose(_:))
-        let appearance = NSPopUpButton()
-        appearance.addItems(withTitles:["跟随系统","浅色","深色"])
-        appearance.selectItem(at:prefs.integer(forKey:"HubAppearance"))
-        appearance.target = self
-        appearance.action = #selector(changeAppearance(_:))
-        group("外观与行为","slider.horizontal.3",[("外观",appearance),("登录时自动启动",login),("关闭主窗口时",close)])
-        source.target = self
-        source.action = #selector(changeSource)
-        group("菜单栏","menubar.rectangle",[("显示时钟",toggle(.clock)),("时钟来源",source),("显示日期",toggle(.date)),
-                     ("显示星期",toggle(.weekday)),("显示秒数",toggle(.seconds)),("24 小时制",toggle(.fullDay))])
-        group("下拉菜单","list.bullet",[("显示双时区时间",toggle(.dual)),("显示电池状态",toggle(.battery)),("显示充电器与功耗",toggle(.charger))])
-        let previewIcon = NSImageView(frame:NSRect(x:632,y:557,width:18,height:18))
-        previewIcon.image = NSImage(systemSymbolName:"clock",accessibilityDescription:"菜单栏预览")
-        previewIcon.contentTintColor = .secondaryLabelColor
-        previewIcon.autoresizingMask = [.minXMargin,.minYMargin]
-        addSubview(previewIcon)
-        preview.frame = NSRect(x:260,y:555,width:364,height:22)
-        preview.alignment = .right
-        preview.textColor = .secondaryLabelColor
-        preview.font = .monospacedDigitSystemFont(ofSize:13,weight:.medium)
-        preview.autoresizingMask = [.width,.minYMargin]
-        addSubview(preview)
-        syncClock()
+        login.toolTip = "登录 Mac 时自动启动 Minimix"
+        login.setAccessibilityHelp("登录 Mac 时自动启动 Minimix")
+        general([("",login),
+            ("外观",popup(["跟随系统","浅色","深色"],"HubAppearance",#selector(changeAppearance(_:)))),
+            ("背景不透明度",opacity),
+            ("关闭主窗口时",popup(["后台运行","退出程序","每次询问"],"CloseBehavior",#selector(changeClose(_:)))),
+            ("温度单位",popup(["°C","°F"],Temperature.key,#selector(changeUnit(_:)))),
+            ("菜单栏面板主题",popup(["GoldenGate","跟随外观","浅色","深色"],"PanelAppearance",#selector(changePanel(_:)))),
+            ("快捷键呼出/关闭监控面板",ShortcutButton(.panel))])
+        opacity.target = self
+        opacity.action = #selector(changeOpacity)
         syncLogin()
+        syncOpacity()
+    }
+    /// One tall card with the general options.
+    private func general(_ rows:[(String,NSControl)]) {
+        let step:CGFloat = 49, height = CGFloat(rows.count)*step+6
+        let box = NSBox(frame:NSRect(x:26,y:535-height,width:628,height:height))
+        box.boxType = .custom
+        box.cornerRadius = 15
+        box.borderColor = .separatorColor
+        box.fillColor = AppStyle.surface
+        box.borderWidth = NSWorkspace.shared.accessibilityDisplayShouldIncreaseContrast ? 1 : 0
+        box.autoresizingMask = [.width,.minYMargin]
+        addSubview(box)
+        for (index,(title,control)) in rows.enumerated() {
+            let mid = 535-3-(CGFloat(index)+0.5)*step
+            if title.isEmpty {
+                control.frame = NSRect(x:45,y:mid-11,width:300,height:22)
+                control.autoresizingMask = [.minYMargin]
+            } else {
+                let label = NSTextField(labelWithString:title)
+                label.frame = NSRect(x:46,y:mid-9,width:300,height:18)
+                label.autoresizingMask = [.minYMargin]
+                addSubview(label)
+                control.setAccessibilityLabel(title)
+                control.frame = NSRect(x:484,y:mid-13,width:152,height:26)
+                control.autoresizingMask = [.minXMargin,.minYMargin]
+                if control === opacity {
+                    opacityLabel = label
+                    control.frame = NSRect(x:424,y:mid-13,width:160,height:26)
+                    percent.frame = NSRect(x:590,y:mid-9,width:46,height:18)
+                    percent.alignment = .right
+                    percent.font = .monospacedDigitSystemFont(ofSize:13,weight:.regular)
+                    percent.autoresizingMask = control.autoresizingMask
+                    addSubview(percent)
+                }
+            }
+            addSubview(control)
+            if index > 0 {
+                let line = NSBox(frame:NSRect(x:41,y:mid+step/2,width:600,height:1))
+                line.boxType = .separator
+                line.autoresizingMask = [.width,.minYMargin]
+                addSubview(line)
+            }
+        }
+    }
+    @objc func changeUnit(_ sender:NSPopUpButton) { prefs.set(sender.indexOfSelectedItem,forKey:Temperature.key); BarReadout.shared.update() }
+    @objc func changePanel(_ sender:NSPopUpButton) {
+        prefs.set(sender.indexOfSelectedItem,forKey:"PanelAppearance")
+        PanelController.shared.rebuild()
     }
     required init?(coder:NSCoder) { fatalError() }
     func syncLogin() {
@@ -386,32 +466,24 @@ final class GeneralView: NSView {
         } catch { NSAlert(error:error).runModal() }
         syncLogin()
     }
+    @objc func changeOpacity() {
+        AppStyle.windowOpacity = opacity.integerValue
+        syncOpacity()
+        appDelegate.controller?.tint?.needsDisplay = true
+    }
+    func syncOpacity() {
+        let value = AppStyle.windowOpacity, solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
+        if opacity.integerValue != value { opacity.integerValue = value }
+        opacity.isEnabled = !solid
+        opacity.setAccessibilityValueDescription("\(value)%")
+        percent.stringValue = solid ? "100%" : "\(value)%"
+        percent.textColor = solid ? .disabledControlTextColor : .secondaryLabelColor
+        opacityLabel?.stringValue = solid ? "背景不透明度（系统已开启“减少透明度”）" : "背景不透明度"
+        opacityLabel?.textColor = solid ? .disabledControlTextColor : .labelColor
+    }
     @objc func changeAppearance(_ sender:NSPopUpButton) {
         prefs.set(sender.indexOfSelectedItem,forKey:"HubAppearance")
         AppStyle.apply()
     }
     @objc func changeClose(_ sender:NSPopUpButton) { prefs.set(sender.indexOfSelectedItem,forKey:"CloseBehavior") }
-    func syncClock() {
-        source.removeAllItems()
-        source.addItems(withTitles:ClockSource.allCases.map(\.title))
-        source.selectItem(at:ClockSource.allCases.firstIndex(of:selectedSource)!)
-        source.toolTip = selectedSource.title
-        for control in dependents {
-            control.isEnabled = Setting.clock.enabled
-            (control as? NSTextField)?.textColor = Setting.clock.enabled ? .labelColor : .disabledControlTextColor
-        }
-        updatePreview()
-    }
-    func updatePreview() {
-        preview.stringValue = Setting.clock.enabled ? (item.button?.title ?? "") : "菜单栏仅显示图标"
-    }
-    @objc func changeSource() { chooseClock(ClockSource.allCases[source.indexOfSelectedItem]) }
-    @objc func changed(_ sender:NSSwitch) {
-        guard let key = switches.first(where: { $0.value === sender })?.key else { return }
-        key.set(sender.state == .on)
-        switch key {
-        case .dual,.battery,.charger: rebuildMenu()
-        default: scheduleClock(); syncClock()
-        }
-    }
 }
