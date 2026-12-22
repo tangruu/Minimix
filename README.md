@@ -4,7 +4,7 @@
 
 一款用 Swift 编写的 macOS 菜单栏工具。点击菜单栏里的硬件读数，就能查看 CPU、GPU、磁盘、内存、网络、电池和功耗，点击时钟可以对照本地时间与北京时间。还能一键切换深色模式、保持亮屏等常用功能。它还支持按应用切换输入法。
 
-<img src="Assets/Screenshots/menu.png" width="400" alt="Minimix 监控面板，显示硬件状态、快捷应用和快捷功能">
+<img src="Assets/Screenshots/monitor-panel.png" width="400" alt="Minimix 监控面板，显示硬件状态、快捷应用和快捷功能">
 
 ## 快速开始
 
@@ -77,7 +77,7 @@ bash build.sh
 
 点击菜单栏时钟打开，显示系统时间和第二时区的时间、日期和时差。点击其中一个，可以选择菜单栏显示哪一个，首次启动默认显示北京时间。系统时间跟随 macOS 的时区和夏令时。没有监控读数时，可以从底部的“打开监控面板”进入监控面板。时钟面板不读取硬件。
 
-<img src="Assets/Screenshots/clock.png" width="300" alt="时钟面板，显示系统时间和北京时间">
+<img src="Assets/Screenshots/clock-panel.png" width="300" alt="时钟面板，显示系统时间和北京时间">
 
 ### 监控面板
 
@@ -110,7 +110,7 @@ bash build.sh
 
 在左侧选择“自动切换输入法”，打开右上角的开关。搜索应用名称或标识符，例如 `VSCode`，勾选左侧复选框，再从右侧选择切换规则。修改会自动保存，下次进入该应用时生效。关闭总开关会停止监听，保留已配置的规则。
 
-<img src="Assets/Screenshots/input-rules.png" width="700" alt="自动切换输入法，搜索 VS Code 并启用规则">
+<img src="Assets/Screenshots/input-switching.png" width="700" alt="自动切换输入法页，为三个应用启用规则">
 
 - **全局默认**用于所有未勾选的应用，初始为“不切换”。已勾选的应用始终以自己的规则为准，规则选“不切换”即可排除某个应用。搜狗英文模式只能按应用设置，不能作为全局默认。
 - **自动记忆**会在离开应用时记录系统输入源，下次进入时恢复。它无法识别第三方输入法的内部中英文状态。
