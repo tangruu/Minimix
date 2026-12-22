@@ -4,7 +4,7 @@
 
 一款用 Swift 编写的 macOS 菜单栏工具。点击菜单栏里的硬件读数，就能查看 CPU、GPU、磁盘、内存、网络、电池和功耗，点击时钟可以对照本地时间与北京时间。还能一键切换深色模式、保持亮屏等常用功能。它还支持按应用切换输入法。
 
-<img src="Assets/Screenshots/monitor-panel.png" width="400" alt="Minimix 监控面板，显示硬件状态、快捷应用和快捷功能">
+<img src="Assets/Screenshots/monitor.png" width="400" alt="Minimix 监控面板，显示硬件状态、快捷应用和快捷功能">
 
 ## 快速开始
 
@@ -65,7 +65,7 @@ bash build.sh
 - **外接设备**　列出 USB 设备的类型、速率和申请的供电，以及能读到的鼠标电量和 DPI，见下文。
 - **功能管理**　勾选监控面板里显示的快捷功能和快捷应用，拖动可以排序。
 
-<img src="Assets/Screenshots/dashboard.png" width="700" alt="Minimix 仪表盘，序列号为示例">
+<img src="Assets/Screenshots/dashboard-page.png" width="700" alt="Minimix 仪表盘，序列号和版号已打码">
 
 点击红色关闭按钮或按 ⌘W 时，默认在后台继续运行。按 ⌘Q 可直接退出。同一时间只会运行一个 Minimix，再次启动会打开已运行的那个主窗口。
 
