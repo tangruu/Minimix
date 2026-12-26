@@ -155,10 +155,7 @@ func connectToPanel(_ item: NSStatusItem) {
     item.button?.setAccessibilityHelp("打开监控面板")
 }
 
-// Screen sleep and fast user switching can overlap. Resume only when both have ended.
 enum MenuBarActivity {
-    private static var observers: [NSObjectProtocol] = []
-    private static var pauses: Set<Notification.Name> = []
     private static var visibilityObservers: [NSObjectProtocol] = []
     private static var clockWindow: NSWindow?
     private static var readoutWindows: [NSWindow] = []
@@ -166,18 +163,17 @@ enum MenuBarActivity {
     // Status items stay installed while macOS slides the menu bar offscreen.
     // The clock and the readouts may also be occluded independently.
     static var clockVisible: Bool {
-        pauses.isEmpty && clockWindow?.occlusionState.contains(.visible) == true
+        !SessionActivity.shared.paused && clockWindow?.occlusionState.contains(.visible) == true
     }
     static var readoutsVisible: Bool {
-        pauses.isEmpty && readoutWindows.contains { $0.occlusionState.contains(.visible) }
+        !SessionActivity.shared.paused && readoutWindows.contains { $0.occlusionState.contains(.visible) }
     }
-    private static func visibilityChanged() {
+    static func visibilityChanged() {
         if clockVisible != (clockTimer != nil) { restartClock() }
         if (readoutsVisible && BarReadout.shared.needsSampling) != BarReadout.shared.running { BarReadout.shared.restart() }
     }
 
     static func update() {
-        let center = NSWorkspace.shared.notificationCenter
         let bar = BarReadout.shared
         let clock = Setting.clock.enabled ? item.button?.window : nil
         let windows = bar.isShown ? BarReadout.readouts.compactMap {
@@ -190,22 +186,6 @@ enum MenuBarActivity {
             visibilityObservers = ([clock].compactMap { $0 } + windows).map { window in
                 NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
                                                         object: window, queue: .main) { _ in visibilityChanged() }
-            }
-        }
-        guard Setting.clock.enabled || bar.isShown else {
-            observers.forEach(center.removeObserver)
-            observers.removeAll()
-            pauses.removeAll()
-            return
-        }
-        guard observers.isEmpty else { return }
-        for (pause, resume) in [(NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification),
-                                (NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification)] {
-            for name in [pause, resume] {
-                observers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
-                    if name == pause { pauses.insert(pause) } else { pauses.remove(pause) }
-                    visibilityChanged()
-                })
             }
         }
     }
@@ -233,7 +213,7 @@ private func observeClock(_ enabled: Bool) {
     }
 }
 func refresh() {
-    guard Setting.clock.enabled else { return }
+    guard !SessionActivity.shared.paused, Setting.clock.enabled else { return }
     item.button?.title = timeString(for:.main, at:Date())
     appDelegate.controller?.clockSettings?.updatePreview()
 }

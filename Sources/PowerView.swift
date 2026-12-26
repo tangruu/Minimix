@@ -171,7 +171,9 @@ final class PowerView: NSView {
         if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
         refresh()
     }
+    private var generation = 0
     private func stop() {
+        generation &+= 1
         if let source { CFRunLoopSourceInvalidate(source) }
         source = nil
         ChipPower.shared.endSteps("page")
@@ -179,8 +181,9 @@ final class PowerView: NSView {
     deinit { if refreshing { stop() } }
     private func tick() {
         ticks += 1
+        let request = generation
         ChipPower.shared.step("page") { [weak self] reading, supported, live in
-            guard let self, refreshing else { return }
+            guard let self, refreshing, request == generation else { return }
             self.live = live
             // Keep the last picture on the first sample after a pause.
             if !supported { chip = .unsupported } else if let reading { chip = .ready(reading) }

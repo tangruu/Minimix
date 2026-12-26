@@ -65,6 +65,7 @@ final class VisibleTimer {
     private weak var window: NSWindow?
     private var timer: Timer?
     private var observer: NSObjectProtocol?
+    private var sessionObserver: NSObjectProtocol?
     private let changed: (Bool) -> Void
     private let tick: () -> Void
     var running: Bool { timer != nil }
@@ -79,14 +80,17 @@ final class VisibleTimer {
     func attach(_ window: NSWindow?) {
         if let observer { NotificationCenter.default.removeObserver(observer) }
         observer = nil
+        if let sessionObserver { NotificationCenter.default.removeObserver(sessionObserver) }
+        sessionObserver = nil
         self.window = window
         if let window {
+            sessionObserver = NotificationCenter.default.addObserver(forName: SessionActivity.changed, object: nil, queue: .main) { [weak self] _ in self?.update() }
             observer = NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification, object: window, queue: .main) { [weak self] _ in self?.update() }
         }
         update()
     }
     private func update() {
-        let visible = window?.occlusionState.contains(.visible) == true
+        let visible = !SessionActivity.shared.paused && window?.occlusionState.contains(.visible) == true
         guard visible != running else { return }
         timer?.invalidate()
         timer = nil

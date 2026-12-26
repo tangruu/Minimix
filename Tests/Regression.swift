@@ -353,8 +353,12 @@ import Cocoa
         let width = ("预计续航约 99 小时 59 分" as NSString).size(withAttributes: [.font:font]).width
         check(width + 24 + 4 <= 177.5)
         print("PASS battery estimate, width", width, "card", battery!.frame.size)
-        panel.close()
-        check(!panel.watchingBattery)
+        SessionActivity.shared.handle(SessionActivity.locked)
+        check(!panel.isOpen && !panel.watchingBattery)
+        panel.open(monitor: true)
+        check(!panel.isOpen)
+        SessionActivity.shared.handle(SessionActivity.unlocked)
+        check(!panel.isOpen)
         Setting.battery.set(false)
         panel.open(monitor: true)
         check(!panel.watchingBattery)
@@ -395,6 +399,32 @@ import Cocoa
             }
             check(clockTimer === timer && bar.ticks == ticks + 1)
         }
+        let session = SessionActivity.shared
+        let rules = inputManager.rules, enabled = inputManager.enabled
+        inputManager.rules = ["local.minimix.unmatched": ["on": "1", "choice": Keyboard.remember]]
+        prefs.set(true, forKey: "AutoInputEnabled")
+        inputManager.configure()
+        KeepAwake.shared.set(true)
+        for _ in 0..<10 {
+            let before = bar.ticks
+            session.handle(SessionActivity.locked)
+            session.handle(SessionActivity.locked)
+            center.post(name: NSWorkspace.willSleepNotification, object: nil)
+            center.post(name: NSWorkspace.didWakeNotification, object: nil)
+            check(!inputManager.watching && clockTimer == nil && !bar.running && KeepAwake.shared.isOn)
+            center.post(name: NSWorkspace.screensDidSleepNotification, object: nil)
+            session.handle(SessionActivity.unlocked)
+            check(session.paused && !bar.running && bar.ticks == before)
+            center.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+            session.handle(SessionActivity.unlocked)
+            check(inputManager.watching && clockTimer != nil && bar.running && bar.ticks == before + 1)
+            check(KeepAwake.shared.isOn)
+        }
+        KeepAwake.shared.set(false)
+        prefs.set(enabled, forKey: "AutoInputEnabled")
+        inputManager.rules = rules
+        inputManager.configure()
+        print("PASS 10 overlapping lock, sleep, wake and unlock cycles with keep awake")
         BarReadout.interval = 1
         bar.update()
         let start = bar.ticks
@@ -639,6 +669,12 @@ import Cocoa
             check(!dash.cards.values.contains { $0 !== card && card.frame.intersects($0.frame) })
             check(card.accessibilityLabel() != nil)
         }
+        let dashboardTicks = dash.ticks
+        SessionActivity.shared.handle(SessionActivity.locked)
+        await wait(1.2)
+        check(!dash.refreshing && dash.ticks == dashboardTicks)
+        SessionActivity.shared.handle(SessionActivity.unlocked)
+        check(dash.refreshing && dash.ticks == dashboardTicks + 1)
         print("PASS dashboard selected hardware, bounds and CPU history")
         c.select(.general)
         await wait(0.1)
@@ -671,6 +707,10 @@ import Cocoa
         for _ in 0..<40 where !window.occlusionState.contains(.visible) || power.ticks < 2 { await wait(0.1) }
         print("Power page visible", window.occlusionState.contains(.visible), "timer", power.refreshing, "watcher", power.watching, "ticks", power.ticks)
         check(window.occlusionState.contains(.visible) && power.refreshing && power.watching && power.ticks >= 2)
+        SessionActivity.shared.handle(SessionActivity.locked)
+        check(!power.refreshing && !power.watching)
+        SessionActivity.shared.handle(SessionActivity.unlocked)
+        check(power.refreshing && power.watching)
         window.miniaturize(nil)
         await wait(1.2)
         check(window.isMiniaturized && !power.refreshing && !power.watching)
@@ -692,6 +732,10 @@ import Cocoa
         check(devices.usbReads == usbCount + 1 && devices.bluetoothReads == bluetoothCount + 1)
         for _ in 0..<100 where !devices.refresh.isEnabled { await wait(0.1) }
         check(devices.refresh.isEnabled && devices.usb != nil)
+        SessionActivity.shared.handle(SessionActivity.locked)
+        check(!devices.refreshing && !devices.watching)
+        SessionActivity.shared.handle(SessionActivity.unlocked)
+        check(devices.refreshing && devices.watching && devices.usbReads == usbCount + 2)
         print("PASS shared refresh USB and Bluetooth", devices.usb!.count, devices.bluetooth?.count ?? -1)
         let sample = #"{"SPBluetoothDataType":[{"device_connected":[{"Board":{"device_minorType":"Keyboard","device_batteryLevelMain":"0%"}},{"Headset":{"device_batteryLevelLeft":"42%","device_batteryLevelRight":"96%"}},{"Unknown":{"device_batteryLevelMain":"255%"}}],"device_not_connected":[{"Old":{}}]}]}"#
         let parsed = BluetoothDevice.connected(in: Data(sample.utf8))

@@ -250,7 +250,7 @@ final class PanelController: NSObject {
     }
     /// The clock opens the clocks, every other item and the shortcut open the monitor.
     func open(from button: NSStatusBarButton? = nil, monitor: Bool = false) {
-        guard window == nil else { return }
+        guard window == nil, !SessionActivity.shared.paused else { return }
         showsClock = !monitor && button != nil && button === item.button && Setting.clock.enabled
         let visible = [item] + BarReadout.readouts.compactMap { BarReadout.shared.items[$0.setting] }
         self.anchor = button ?? visible.first { $0.isVisible }?.button

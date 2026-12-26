@@ -66,6 +66,14 @@ final class MouseReader {
     private var waiting: [() -> Void] = []
     private var again = false
 
+    private var generation = 0
+
+    func cancelPending() {
+        generation &+= 1
+        waiting.removeAll()
+        again = false
+    }
+
     /// Several requests at the same time share one reading.
     func read(fresh: Bool = false, _ done: @escaping () -> Void) {
         waiting.append(done)
@@ -74,10 +82,11 @@ final class MouseReader {
     }
     private func start(_ fresh: Bool) {
         reads += 1
-        let modules = modules
+        let modules = modules, request = generation
         queue.async { [self] in
             let reports = modules.map { $0.read(fresh: fresh) }
             DispatchQueue.main.async { [self] in
+                guard request == generation else { return }
                 merge(reports)
                 if again { again = false; start(true); return }
                 let callbacks = waiting

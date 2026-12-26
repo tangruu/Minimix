@@ -76,6 +76,7 @@ final class DevicesView: NSView {
                 if let lastBluetoothRead, ProcessInfo.processInfo.systemUptime - lastBluetoothRead < 10 { return }
                 readBluetooth()
             } else {
+                if SessionActivity.shared.paused { lastBluetoothRead = nil }
                 if let task = bluetoothTask, task.isRunning { task.terminate() }
                 if bluetoothTask != nil { lastBluetoothRead = nil }
                 bluetoothTask = nil
@@ -156,7 +157,11 @@ final class DevicesView: NSView {
         }
     }
     private func readMice() {
-        MouseReader.shared.read(fresh: fresh) { [weak self] in self?.rebuild() }
+        let request = usbReads
+        MouseReader.shared.read(fresh: fresh) { [weak self] in
+            guard let self, timer.running, request == usbReads else { return }
+            rebuild()
+        }
         fresh = false
     }
 

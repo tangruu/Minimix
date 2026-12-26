@@ -130,7 +130,7 @@ final class InputManager: NSObject {
     }
     func configure() {
         let center = NSWorkspace.shared.notificationCenter
-        let needed = enabled && (fallback != Keyboard.keep || rules.values.contains { $0["on"] == "1" && $0["choice"] != Keyboard.keep })
+        let needed = !SessionActivity.shared.paused && enabled && (fallback != Keyboard.keep || rules.values.contains { $0["on"] == "1" && $0["choice"] != Keyboard.keep })
         if watching { center.removeObserver(self) }
         watching = needed
         if needed {
