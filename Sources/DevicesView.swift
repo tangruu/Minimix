@@ -13,6 +13,14 @@ final class DevicesView: NSView {
     private(set) var usb: [USBDevice]?
     private(set) var showsHubs = prefs.bool(forKey: hubsKey)
     private(set) var usbReads = 0
+    let refresh = NSButton(title: "刷新", target: nil, action: nil)
+    private var usbPending = false
+    private(set) var bluetoothReads = 0
+    private var bluetoothTask: Process?
+    private(set) var bluetooth: [BluetoothDevice]?
+    private var bluetoothError = false
+    private var lastBluetoothRead: TimeInterval?
+    private var bluetoothRevision = 0
     private var fresh = false
     private var shown: [String] = []
     var refreshing: Bool { timer.running }
@@ -25,6 +33,16 @@ final class DevicesView: NSView {
         title.frame = NSRect(x: 26, y: 553, width: 200, height: 27)
         title.autoresizingMask = [.minYMargin]
         addSubview(title)
+        refresh.frame = NSRect(x: 562, y: 551, width: 92, height: 30)
+        refresh.autoresizingMask = [.minXMargin, .minYMargin]
+        refresh.bezelStyle = .rounded
+        refresh.image = NSImage(systemSymbolName: "arrow.clockwise", accessibilityDescription: nil)
+        refresh.imagePosition = .imageLeading
+        refresh.toolTip = "刷新 USB 和蓝牙设备"
+        refresh.setAccessibilityLabel("刷新 USB 和蓝牙设备")
+        refresh.target = self
+        refresh.action = #selector(refreshDevices)
+        addSubview(refresh)
         scroll.frame = NSRect(x: 0, y: 0, width: 680, height: 541)
         scroll.autoresizingMask = [.width, .height]
         scroll.drawsBackground = false
@@ -53,7 +71,17 @@ final class DevicesView: NSView {
             watcher = visible ? USBWatcher { [weak self] in self?.reload() } : nil
             // The first tick follows at once and reads the mice.
             fresh = visible
-            if visible { readUSB() }
+            if visible {
+                readUSB()
+                if let lastBluetoothRead, ProcessInfo.processInfo.systemUptime - lastBluetoothRead < 10 { return }
+                readBluetooth()
+            } else {
+                if let task = bluetoothTask, task.isRunning { task.terminate() }
+                if bluetoothTask != nil { lastBluetoothRead = nil }
+                bluetoothTask = nil
+                usbPending = false
+                refresh.isEnabled = false
+            }
         }, tick: { [weak self] in self?.readMice() })
         rebuild()
     }
@@ -65,12 +93,66 @@ final class DevicesView: NSView {
 
     // MARK: Reading
 
+    @objc private func refreshDevices() {
+        guard timer.running, refresh.isEnabled else { return }
+        reload()
+        readBluetooth()
+    }
+
+    private func updateRefreshButton() {
+        refresh.isEnabled = timer.running && !usbPending && bluetoothTask == nil
+    }
+
+    // Some BLE keyboards expose charge only in the system report. Never run this on the mouse timer.
+    private func readBluetooth() {
+        guard timer.running, bluetoothTask == nil else { return }
+        bluetoothRevision += 1
+        bluetoothReads += 1
+        let task = Process(), pipe = Pipe()
+        task.executableURL = URL(fileURLWithPath: "/usr/sbin/system_profiler")
+        task.arguments = ["SPBluetoothDataType", "-json", "-timeout", "8"]
+        task.standardOutput = pipe
+        task.standardError = FileHandle.nullDevice
+        do { try task.run() } catch {
+            bluetoothError = true
+            bluetooth = nil
+            rebuild()
+            return
+        }
+        bluetoothTask = task
+        updateRefreshButton()
+        rebuild()
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            task.waitUntilExit()
+            let devices = task.terminationStatus == 0 ? BluetoothDevice.connected(in: data) : nil
+            DispatchQueue.main.async {
+                guard let self, self.bluetoothTask === task else { return }
+                self.bluetoothTask = nil
+                self.updateRefreshButton()
+                self.bluetoothRevision += 1
+                if devices != nil { self.lastBluetoothRead = ProcessInfo.processInfo.systemUptime }
+                self.bluetooth = devices
+                self.bluetoothError = devices == nil
+                self.rebuild()
+            }
+        }
+    }
     private func reload() { fresh = true; readUSB(); readMice() }
     private func readUSB() {
         usbReads += 1
+        let request = usbReads
+        usbPending = true
+        updateRefreshButton()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let devices = USBDevice.all()
-            DispatchQueue.main.async { self?.usb = devices; self?.rebuild() }
+            DispatchQueue.main.async {
+                guard let self, self.timer.running, self.usbReads == request else { return }
+                self.usbPending = false
+                self.updateRefreshButton()
+                self.usb = devices
+                self.rebuild()
+            }
         }
     }
     private func readMice() {
@@ -85,6 +167,7 @@ final class DevicesView: NSView {
         let reader = MouseReader.shared
         let state = reader.mice.map { "\($0.key)\($0.name)\($0.batteryText ?? "")\($0.charging)\($0.dpi ?? 0)\($0.dpiSource ?? "")\($0.answered)\($0.answered ? "" : Self.time($0.read))" }
             + (usb ?? []).map { "\($0)" } + ["\(usb == nil) \(reader.needsPermission) \(reader.hasUnknownSilent) \(showsHubs)"]
+            + [String(bluetoothRevision)]
         guard state != shown else { return }
         shown = state
         content.arrangedSubviews.forEach { $0.removeFromSuperview() }
@@ -93,6 +176,24 @@ final class DevicesView: NSView {
             reader.mice.forEach { fill(card($0)) }
             if reader.needsPermission { fill(permission()) }
             if reader.mice.isEmpty && reader.hasUnknownSilent { fill(message("鼠标没有回应，可能在休眠。晃动鼠标后，几秒内会自动显示。")) }
+        }
+        heading("蓝牙设备", "antenna.radiowaves.left.and.right", bluetoothTask == nil ? "" : "正在读取…")
+        if let bluetooth, !bluetooth.isEmpty {
+            let rows = NSStackView()
+            rows.orientation = .vertical
+            rows.spacing = 12
+            for device in bluetooth {
+                let name = text(device.name)
+                let level = text(device.battery ?? "未上报电量", 12, .medium, device.battery == nil ? .secondaryLabelColor : .labelColor)
+                level.setContentCompressionResistancePriority(.required, for: .horizontal)
+                let row = NSStackView(views: [icon(device.symbol, 15, 22), name, level])
+                name.setContentHuggingPriority(.defaultLow, for: .horizontal)
+                rows.addArrangedSubview(row)
+                row.widthAnchor.constraint(equalTo: rows.widthAnchor).isActive = true
+            }
+            fill(box(rows))
+        } else if bluetoothTask == nil {
+            fill(message(bluetoothError ? "无法读取蓝牙设备，请刷新重试。" : "没有已连接的蓝牙设备。"))
         }
         heading("USB 设备", "cable.connector", "申请供电是设备声明的上限，不是实际用电。")
         guard let usb else { return }

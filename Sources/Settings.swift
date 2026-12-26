@@ -34,30 +34,112 @@ enum AppStyle {
     }
 }
 
-/// An even tint over the blurred window background, so text stays readable on any desktop picture.
-/// With 减少透明度 switched on the system stops blurring and the tint becomes solid.
-private final class TintView: NSView {
-    private let color: NSColor
-    private let alpha: (_ dark: Bool) -> CGFloat
-    private var observer: NSObjectProtocol?
-    init(_ frame: NSRect, _ color: NSColor, _ alpha: @escaping (_ dark: Bool) -> CGFloat) {
-        (self.color, self.alpha) = (color, alpha)
-        super.init(frame:frame)
-        observer = NSWorkspace.shared.notificationCenter.addObserver(forName:NSWorkspace.accessibilityDisplayOptionsDidChangeNotification,object:nil,queue:.main) { [weak self] _ in
-            self?.needsDisplay = true
-            appDelegate.controller?.general?.syncOpacity()
+/// WindowServer blurs the pixels behind the window before AppKit draws its contents.
+/// The private entry points are optional. Fall back to a full-strength AppKit material.
+private enum WindowBlur {
+    private typealias Connection = @convention(c) () -> Int32
+    private typealias SetRadius = @convention(c) (Int32, Int32, Int32) -> Int32
+    private static let connection: Connection? = symbol("CGSMainConnectionID", "SLSMainConnectionID")
+    private static let setRadius: SetRadius? = symbol("CGSSetWindowBackgroundBlurRadius", "SLSSetWindowBackgroundBlurRadius")
+
+    private static func symbol<T>(_ names: String...) -> T? {
+        guard let handle = dlopen(nil, RTLD_LAZY) else { return nil }
+        defer { dlclose(handle) }
+        for name in names {
+            if let address = dlsym(handle, name) { return unsafeBitCast(address, to: T.self) }
         }
+        return nil
+    }
+
+    static func set(_ radius: Int32, on window: NSWindow) -> Bool {
+        guard let connection, let setRadius, let number = Int32(exactly: window.windowNumber), number > 0 else { return false }
+        return setRadius(connection(), number, radius) == 0
+    }
+}
+
+/// This view sits below all controls. The slider only changes the tint over the blur.
+private final class WindowBackdrop: NSView {
+    private let material = NSVisualEffectView()
+    private let tint = NSView()
+    private let sidebar = NSView()
+    private var observer: NSObjectProtocol?
+    private var usingWindowBlur = false
+    private var wantsBlur = false
+
+    override init(frame: NSRect) {
+        super.init(frame: frame)
+        material.material = .fullScreenUI
+        material.blendingMode = .behindWindow
+        material.state = .active
+        material.isHidden = true
+        for view in [material, tint, sidebar] {
+            view.frame = bounds
+            view.autoresizingMask = [.width, .height]
+            addSubview(view)
+        }
+        tint.wantsLayer = true
+        sidebar.wantsLayer = true
+        sidebar.frame.size.width = 190
+        sidebar.autoresizingMask = [.height]
     }
     required init?(coder: NSCoder) { fatalError() }
-    deinit { if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) } }
-    override func draw(_ dirtyRect: NSRect) {
-        let solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency
-        color.withAlphaComponent(solid ? 1 : alpha(effectiveAppearance.isDark)).setFill()
-        bounds.fill()
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if window !== newWindow {
+            if usingWindowBlur, let window { _ = WindowBlur.set(0, on: window) }
+            usingWindowBlur = false
+            wantsBlur = false
+            if let observer { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
+            observer = nil
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard window != nil, observer == nil else { return }
+        observer = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            self?.updateOpacity()
+            appDelegate.controller?.general?.syncOpacity()
+        }
+        updateOpacity()
     }
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        needsDisplay = true
+        updateOpacity()
+    }
+
+    func updateOpacity() {
+        guard let window else { return }
+        let workspace = NSWorkspace.shared
+        let solid = workspace.accessibilityDisplayShouldReduceTransparency
+        let opacity = solid ? 1 : CGFloat(AppStyle.windowOpacity) / 100
+        // Only enter or leave blur mode at the opaque endpoint, never vary the
+        // radius or fade the effect while dragging through translucent values.
+        if wantsBlur != (opacity < 1) {
+            wantsBlur = opacity < 1
+            if wantsBlur {
+                usingWindowBlur = WindowBlur.set(48, on: window)
+            } else if usingWindowBlur {
+                _ = WindowBlur.set(0, on: window)
+                usingWindowBlur = false
+            }
+            material.isHidden = !wantsBlur || usingWindowBlur
+        }
+
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let dark = effectiveAppearance.isDark
+            // The untinted blur needs a contrast floor. AppKit's fallback supplies its own.
+            // Lighten the tint at the low end, preserving the default 40% and higher settings.
+            let relief = 0.08 * max(0, 1 - opacity / 0.4)
+            let minimum: CGFloat = usingWindowBlur ? (dark ? 0.48 : 0.42) - relief : (dark ? 0.2 : 0)
+            let floor = workspace.accessibilityDisplayShouldIncreaseContrast ? max(minimum, 0.8) : minimum
+            let alpha = floor + (1 - floor) * opacity
+            tint.layer?.backgroundColor = AppStyle.canvas.withAlphaComponent(alpha).cgColor
+            let side = AppStyle.sidebarTint * (dark ? 0.75 : 1) * (0.5 + 0.5 * min(1, opacity / 0.4))
+            sidebar.layer?.backgroundColor = AppStyle.sidebar.withAlphaComponent(solid ? 1 : side).cgColor
+        }
     }
 }
 
@@ -125,6 +207,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps:true)
         controller?.window?.deminiaturize(nil)
         controller?.window?.makeKeyAndOrderFront(nil)
+        if let window = controller?.window { PermissionGuide.presentIfNeeded(on: window) }
     }
 }
 
@@ -175,17 +258,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     private static let fullHeight: CGFloat = 690, minHeight: CGFloat = 640
     let sidebar = NSTableView()
     let detail = NSView()
-    /// Redrawn while the opacity slider moves.
-    private(set) weak var tint: NSView?
+    fileprivate weak var backdrop: WindowBackdrop?
     var editor: InputEditor?
     var general: GeneralView?
-    var menuBar: MenuBarView?
+    var clockSettings: ClockSettingsView?
+    var monitorSettings: MonitorSettingsView?
     var power: PowerView?
     var dashboard: DashboardView?
     var features: FeaturesView?
     var devices: DevicesView?
-    enum Page: Int, CaseIterable { case dashboard, general, menuBar, input, power, devices, features }
-    let pages = [("仪表盘","gauge.with.dots.needle.50percent"),("通用设置","gearshape"),("菜单栏设置","menubar.rectangle"),
+    enum Page: Int, CaseIterable { case dashboard, general, clock, monitor, input, power, devices, features }
+    let pages = [("仪表盘","gauge.with.dots.needle.50percent"),("通用设置","gearshape"),("双时区时钟","clock"),("性能监控","waveform.path.ecg"),
                  ("自动切换输入法","keyboard"),("电源与功耗","bolt"),("外接设备","cable.connector"),("功能管理","square.grid.2x2")]
     func select(_ page:Page) { sidebar.selectRowIndexes(IndexSet(integer:page.rawValue),byExtendingSelection:false) }
     init() {
@@ -199,35 +282,28 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         win.titleVisibility = .hidden
         win.titlebarAppearsTransparent = true
         win.isOpaque = false
-        win.backgroundColor = .clear
+        // Keep AppKit's normal window shape even with the custom translucent backdrop.
+        win.backgroundColor = NSColor.windowBackgroundColor.withAlphaComponent(0.01)
         win.titlebarSeparatorStyle = .none
         // The background reaches under the title bar, the pages start below it.
         let bar = win.frame.height-win.contentLayoutRect.height, previousSize = win.contentLayoutRect.size
         func fit(_ size:NSSize) { win.setContentSize(NSSize(width:size.width,height:size.height+bar)) }
         win.contentMinSize = NSSize(width:780,height:Self.minHeight+bar)
-        let blur = NSVisualEffectView(frame:NSRect(x:0,y:0,width:870,height:604+bar))
-        // The thinnest system material. The tint above it sets how much shows through.
-        blur.material = .fullScreenUI
-        blur.blendingMode = .behindWindow
-        // Stay translucent when another window has the focus.
-        blur.state = .active
-        win.contentView = blur
+        let content = NSView(frame:NSRect(x:0,y:0,width:870,height:604+bar))
+        win.contentView = content
+        content.wantsLayer = true
+        content.layer?.cornerCurve = .continuous
+        content.layer?.masksToBounds = true
+        updateWindowCorners()
         fit(NSSize(width:870,height:604))
         win.delegate = self
-        let tint = TintView(blur.bounds,AppStyle.canvas) { dark in
-            // White text needs a little shade even at 0%.
-            let least: CGFloat = dark ? 0.2 : 0
-            return least+(1-least)*CGFloat(AppStyle.windowOpacity)/100
-        }
-        self.tint = tint
-        tint.autoresizingMask = [.width,.height]
-        blur.addSubview(tint)
-        let sideTint = TintView(NSRect(x:0,y:0,width:190,height:blur.bounds.height),AppStyle.sidebar) { AppStyle.sidebarTint*($0 ? 0.75 : 1) }
-        sideTint.autoresizingMask = [.height]
-        blur.addSubview(sideTint)
+        let backdrop = WindowBackdrop(frame:content.bounds)
+        backdrop.autoresizingMask = [.width,.height]
+        content.addSubview(backdrop)
+        self.backdrop = backdrop
         let root = NSView(frame:NSRect(x:0,y:0,width:870,height:604))
         root.autoresizingMask = [.width,.height]
-        blur.addSubview(root)
+        content.addSubview(root)
         let side = NSView(frame:NSRect(x:0,y:0,width:190,height:604))
         side.autoresizingMask = [.height]
         root.addSubview(side)
@@ -263,10 +339,10 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         sidebar.addTableColumn(column)
         scroll.documentView = sidebar
         side.addSubview(scroll)
-        let line = NSBox(frame:NSRect(x:189,y:0,width:1,height:blur.bounds.height))
+        let line = NSBox(frame:NSRect(x:189,y:0,width:1,height:content.bounds.height))
         line.boxType = .separator
         line.autoresizingMask = [.height]
-        blur.addSubview(line)
+        content.addSubview(line)
         detail.frame = NSRect(x:190,y:0,width:680,height:604)
         detail.autoresizingMask = [.width,.height]
         root.addSubview(detail)
@@ -286,23 +362,27 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { SidebarRow() }
     func numberOfRows(in tableView:NSTableView) -> Int { pages.count }
     func tableView(_ tableView:NSTableView, viewFor column:NSTableColumn?, row:Int) -> NSView? {
-        SidebarCell(pages[row].0,pages[row].1,[NSColor.systemIndigo,.systemGray,.systemBlue,.systemTeal,.systemGreen,.systemPink,.systemOrange][row])
+        SidebarCell(pages[row].0,pages[row].1,[NSColor.systemIndigo,.systemGray,.systemBlue,.systemPurple,.systemTeal,.systemGreen,.systemPink,.systemOrange][row])
     }
     func tableViewSelectionDidChange(_ notification:Notification) {
         if let page = Page(rawValue:sidebar.selectedRow) { display(page) }
     }
     func display(_ page:Page) {
         detail.subviews.forEach { $0.removeFromSuperview() }
-        (general, menuBar, editor, power, dashboard, features, devices) = (nil, nil, nil, nil, nil, nil, nil)
+        (general, clockSettings, monitorSettings, editor, power, dashboard, features, devices) = (nil, nil, nil, nil, nil, nil, nil, nil)
         let view: NSView
         switch page {
         case .dashboard:
             let pane = DashboardView()
             dashboard = pane
             view = pane
-        case .menuBar:
-            let pane = MenuBarView()
-            menuBar = pane
+        case .clock:
+            let pane = ClockSettingsView()
+            clockSettings = pane
+            view = pane
+        case .monitor:
+            let pane = MonitorSettingsView()
+            monitorSettings = pane
             view = pane
         case .general:
             let pane = GeneralView()
@@ -330,10 +410,17 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
         detail.addSubview(view)
         window?.recalculateKeyViewLoop()
     }
-    func syncClock() { menuBar?.sync() }
+    func syncClock() { clockSettings?.sync() }
+    private func updateWindowCorners() {
+        guard let window, let layer = window.contentView?.layer else { return }
+        let radius: CGFloat
+        if #available(macOS 26, *) { radius = 16 } else { radius = 10 }
+        layer.cornerRadius = window.styleMask.contains(.fullScreen) ? 0 : radius
+    }
+    func windowDidEnterFullScreen(_ notification: Notification) { updateWindowCorners() }
+    func windowDidExitFullScreen(_ notification: Notification) { updateWindowCorners() }
     func windowDidBecomeKey(_ notification: Notification) {
         general?.syncLogin()
-        power?.refresh()
     }
     func windowShouldClose(_ sender:NSWindow) -> Bool {
         var behavior = prefs.integer(forKey:"CloseBehavior")
@@ -469,7 +556,7 @@ final class GeneralView: NSView {
     @objc func changeOpacity() {
         AppStyle.windowOpacity = opacity.integerValue
         syncOpacity()
-        appDelegate.controller?.tint?.needsDisplay = true
+        appDelegate.controller?.backdrop?.updateOpacity()
     }
     func syncOpacity() {
         let value = AppStyle.windowOpacity, solid = NSWorkspace.shared.accessibilityDisplayShouldReduceTransparency

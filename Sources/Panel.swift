@@ -1,4 +1,68 @@
 import Cocoa
+import IOKit.ps
+
+/// Kept across panel openings. Power notifications and panel rebuilds share one deadline.
+struct BatteryEstimate {
+    private var next: ContinuousClock.Instant?
+    private var cached: String?
+    func due(at now: ContinuousClock.Instant = .now) -> Bool {
+        next.map { now >= $0 } ?? true
+    }
+    mutating func text(plugged: Bool?, at now: ContinuousClock.Instant = .now,
+                       read: () -> TimeInterval = { IOPSGetTimeRemainingEstimate() }) -> String? {
+        guard plugged == false else {
+            cached = nil
+            return nil
+        }
+        if due(at: now) {
+            next = now.advanced(by: .seconds(60))
+            cached = PanelController.estimate(read())
+        }
+        return cached ?? "估算中"
+    }
+}
+
+/// A separate button keeps the rest of the network card linked to System Settings.
+final class NetworkAddressButton: NSButton {
+    private var address: String?
+    private var feedback: Timer?
+    private let clipboard: NSPasteboard
+    init(frame: NSRect, clipboard: NSPasteboard = .general) {
+        self.clipboard = clipboard
+        super.init(frame: frame)
+        isBordered = false
+        font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        target = self
+        action = #selector(copyAddress)
+        displayAddress()
+    }
+    required init?(coder: NSCoder) { fatalError() }
+
+    func update(_ value: String?) {
+        guard value != address else { return }
+        address = value
+        displayAddress()
+    }
+    private func displayAddress() {
+        feedback?.invalidate()
+        feedback = nil
+        title = address ?? "未连接"
+        isEnabled = address != nil
+        contentTintColor = isEnabled ? StatCard.accent : .secondaryLabelColor
+        toolTip = address.map { "复制 IP 地址 " + $0 }
+        setAccessibilityLabel(toolTip ?? "网络未连接")
+    }
+    @objc private func copyAddress() {
+        guard let address else { return }
+        clipboard.clearContents()
+        title = clipboard.setString(address, forType: .string) ? "IP 已复制到剪贴板" : "复制失败"
+        NSAccessibility.post(element: self, notification: .announcementRequested,
+                             userInfo: [.announcement: title, .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+        feedback?.invalidate()
+        feedback = Timer.scheduledTimer(withTimeInterval: 1.5, repeats: false) { [weak self] _ in self?.displayAddress() }
+    }
+    deinit { feedback?.invalidate() }
+}
 
 /// A round button with a caption. Switched-on actions use the accent color.
 final class ActionButton: NSButton {
@@ -148,10 +212,14 @@ final class PanelController: NSObject {
 
     private var clocks: [ClockButton] = []
     private var buttons: [(QuickAction, ActionButton)] = []
-    private var cpu: StatCard?, gpu: StatCard?, disk: StatCard?, memory: StatCard?, network: StatCard?, battery: StatCard?, power: StatCard?
+    private var cpu: StatCard?, gpu: StatCard?, disk: StatCard?, memory: StatCard?, network: StatCard?, battery: StatCard?, power: StatCard?, fan: StatCard?
+    private weak var addressButton: NetworkAddressButton?
     private var uptime: NSTextField?
     private var data: Properties = [:]
     private var gauge: Int?
+    private var batterySource: CFRunLoopSource?
+    private var remaining = BatteryEstimate()
+    var watchingBattery: Bool { batterySource != nil }
     var isOpen: Bool { window != nil }
     /// Which of the two is open.
     private(set) var showsClock = false
@@ -219,6 +287,7 @@ final class PanelController: NSObject {
         let x = min(max(anchor.midX - width / 2, screen.frame.minX + 6), screen.frame.maxX - width - 6)
         panel.setFrameOrigin(NSPoint(x: x, y: min(anchor.minY, screen.visibleFrame.maxY) - 4 - height))
         window = panel
+        if !showsClock { NotchStrip.shared.watch() }
         refreshActions()
         start()
         panel.makeKeyAndOrderFront(nil)
@@ -234,6 +303,8 @@ final class PanelController: NSObject {
         timer?.invalidate()
         timer = nil
         stats = nil
+        if let batterySource { CFRunLoopSourceInvalidate(batterySource) }
+        batterySource = nil
         lastChip = nil
         ChipPower.shared.endSteps("panel")
         if let monitor { NSEvent.removeMonitor(monitor) }
@@ -242,6 +313,7 @@ final class PanelController: NSObject {
         observers = []
         window.contentView = nil
         window.close()
+        fan = nil
         (cpu, gpu, disk, memory, network, battery, power, uptime) = (nil, nil, nil, nil, nil, nil, nil, nil)
         (clocks, buttons, data, gauge) = ([], [], [:], nil)
         anchor?.highlight(false)
@@ -287,21 +359,28 @@ final class PanelController: NSObject {
         if Setting.disk.enabled { disk = StatCard("磁盘", icon: .symbol("internaldrive"), action: opens("x-apple.systempreferences:com.apple.settings.Storage")) }
         if Setting.memory.enabled { memory = StatCard("RAM", icon: .chip("RAM"), action: monitor) }
         if Setting.battery.enabled { battery = StatCard("电池", icon: .symbol("battery.75percent"), action: { [weak self] in self?.openSettings(.power) }) }
-        if Setting.network.enabled { network = StatCard("INTERNET", icon: .symbol("network"), action: opens("x-apple.systempreferences:com.apple.Network-Settings.extension")) }
+        if Setting.network.enabled { network = StatCard("网络", icon: .symbol("network"), action: opens("x-apple.systempreferences:com.apple.Network-Settings.extension")) }
         if Setting.charger.enabled { power = StatCard("功耗", icon: .symbol("bolt"), action: { [weak self] in self?.openSettings(.power) }) }
-        rows([disk, memory, battery, network, power].compactMap { $0 }, 85)
+        if Setting.fan.enabled { fan = .fan() }
+        rows([disk, memory, battery, network, power, fan].compactMap { $0 }, 85)
+        if let network {
+            let button = NetworkAddressButton(frame: NSRect(x: network.frame.minX + 8, y: network.frame.minY + 55,
+                                                            width: network.frame.width - 16, height: 26))
+            content.addSubview(button)
+            addressButton = button
+        }
         show(SystemSnapshot())
         if battery != nil || power != nil {
-            data = readBattery()
-            gauge = data["UpdateTime"] as? Int
-            show(power == nil ? LivePower() : LivePower.read(), nil, true)
+            reloadBattery()
+            if power != nil { show(LivePower.read(), nil, true) }
         }
 
         let apps = QuickApps.paths.filter { FileManager.default.fileExists(atPath: $0) }
         if !apps.isEmpty {
+            let iconSize: CGFloat = 30
             let step = min(74, 370 / CGFloat(apps.count)), start = 200 - step * CGFloat(apps.count - 1) / 2
             for (index, path) in apps.enumerated() {
-                let button = NSButton(frame: NSRect(x: start + step * CGFloat(index) - 11, y: y - 6, width: 22, height: 22))
+                let button = NSButton(frame: NSRect(x: start + step * CGFloat(index) - iconSize / 2, y: y - 3, width: iconSize, height: iconSize))
                 button.isBordered = false
                 button.image = NSWorkspace.shared.icon(forFile: path)
                 button.imageScaling = .scaleProportionallyUpOrDown
@@ -364,12 +443,38 @@ final class PanelController: NSObject {
         }
         observe(NSWorkspace.shared.notificationCenter, NSWorkspace.activeSpaceDidChangeNotification) { [weak self] in self?.close() }
         observe(.default, NSApplication.didChangeScreenParametersNotification) { [weak self] in self?.close() }
-        guard showsClock else { return }
+        guard showsClock else {
+            observe(.default, NotchStrip.changed) { [weak self] in self?.refreshActions() }
+            return
+        }
         for name in [Notification.Name.NSSystemClockDidChange, .NSSystemTimeZoneDidChange] {
             observe(.default, name) { [weak self] in self?.clocks.forEach { $0.update() }; self?.startClock() }
         }
     }
+    static func estimate(_ seconds: TimeInterval) -> String {
+        guard seconds.isFinite, seconds >= 0, seconds < 360000 else { return "估算中" }
+        let minutes = Int(seconds / 60)
+        if minutes == 0 { return "不足 1 分钟" }
+        if minutes < 60 { return "约 \(minutes) 分钟" }
+        let hours = "约 \(minutes / 60) 小时"
+        return minutes % 60 == 0 ? hours : hours + " \(minutes % 60) 分"
+    }
+
+    private func reloadBattery() {
+        data = readBattery()
+        gauge = data["UpdateTime"] as? Int
+        if battery != nil { showBattery(PowerReading(data)) }
+    }
+
     private func startMonitor() {
+        if battery != nil {
+            batterySource = IOPSNotificationCreateRunLoopSource({ _ in
+                let panel = PanelController.shared
+                guard panel.battery != nil else { return }
+                panel.reloadBattery()
+            }, nil)?.takeRetainedValue()
+            if let batterySource { CFRunLoopAddSource(CFRunLoopGetMain(), batterySource, .commonModes) }
+        }
         let stats = SystemStats()
         self.stats = stats
         let timer = Timer(timeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
@@ -395,24 +500,27 @@ final class PanelController: NSObject {
         let time = "开机时间：" + SystemStats.uptime()
         if uptime?.stringValue != time { uptime?.stringValue = time }
         let shown: [(StatCard?, SystemStats.Part)] = [(cpu, .cpu), (cpu, .temperature), (gpu, .gpu), (disk, .disk), (memory, .memory), (network, .network)]
-        let parts = Set(shown.filter { $0.0 != nil }.map(\.1))
+        var parts = Set(shown.filter { $0.0 != nil }.map(\.1))
+        if fan != nil && !SystemStats.fanlessAir { parts.insert(.fan) }
         if !parts.isEmpty { stats.sample(parts) { [weak self] in if self?.stats === stats { self?.show($0) } } }
-        func reload() { if let time = batteryUpdateTime(), time != gauge { data = readBattery(); gauge = time } }
+        if battery != nil || power != nil {
+            if let time = batteryUpdateTime(), time != gauge {
+                reloadBattery()
+            } else if battery != nil, data["ExternalConnected"] as? Bool == false, remaining.due() {
+                showBattery(PowerReading(data))
+            }
+        }
         if power != nil {
             ChipPower.shared.step("panel") { [weak self] reading, supported, live in
                 guard let self, self.stats === stats else { return }
-                reload()
                 show(live, reading, supported)
             }
-        } else if battery != nil {
-            let old = gauge
-            reload()
-            if gauge != old { show(LivePower(), nil, true) }
         }
     }
     private func show(_ now: SystemSnapshot) {
         cpu?.showCPU(now.cpu, now.cpuTemperature)
         gpu?.showGPU(now.gpu)
+        if fan != nil && !SystemStats.fanlessAir { fan?.showFan(now.fanRPM) }
         typealias Item = StatCard.Item
         func size(_ bytes: Double?, _ unit: Double, _ digits: Int) -> String { bytes.map { String(format: "%.*f GB", digits, $0 / unit) } ?? "—" }
         disk?.heading = now.diskName
@@ -422,19 +530,49 @@ final class PanelController: NSObject {
             Item("R: " + Self.speed(now.reading), .left(), 71, 9), Item("W: " + Self.speed(now.writing), .left(72), 71, 9),
             Item("详细>", .right(), 71, 10, StatCard.accent)], bar: used)
         let total = now.memoryTotal, unit = 1_073_741_824.0
-        memory?.show("", [Item("可用:" + size(now.memoryUsed.map { total - $0 }, unit, 1), .left(), 37), Item("共:" + size(total, unit, 1), .right(), 37)],
-                     bar: (now.memoryUsed ?? 0) / total)
-        let online = now.address != nil
-        network?.show(">", [Item(Self.speed(now.receiving), .left(14), 42.5, 11, symbol: "arrow.down"), Item(Self.speed(now.sending), .left(98), 42.5, 11, symbol: "arrow.up"),
-                            Item(now.address ?? "未连接", .center, 68, 12, online ? StatCard.accent : .secondaryLabelColor, symbol: online ? "arrow.left.arrow.right" : nil)])
+        let share = now.memoryUsed.map { min(1, max(0, $0 / total)) }
+        memory?.show(share.map { String(format: "%.0f%%", 100 * $0) } ?? "—", [
+            Item("可用:" + size(now.memoryUsed.map { total - $0 }, unit, 1), .left(), 37),
+            Item("共:" + size(total, unit, 1), .right(), 37),
+            Item("详细>", .right(), 71, 10, StatCard.accent)], bar: share)
+        network?.show(">", [Item(Self.speed(now.receiving), .left(14), 42.5, 11, symbol: "arrow.down"),
+                            Item(Self.speed(now.sending), .left(98), 42.5, 11, symbol: "arrow.up")])
+        addressButton?.update(now.address)
     }
+    private func showBattery(_ reading: PowerReading) {
+        guard let battery else { return }
+        let duration = remaining.text(plugged: reading.plugged)
+        battery.show(reading.temperature.map(Temperature.text) ?? "—", Self.batteryItems(reading, duration: duration))
+    }
+
+    static func batteryItems(_ reading: PowerReading, duration: String?) -> [StatCard.Item] {
+        typealias Item = StatCard.Item
+        var items = [Item]()
+        func row(_ name: String, _ value: String, _ y: CGFloat, valueSize: CGFloat = 11) {
+            items.append(Item(name, .left(), y, 11, .secondaryLabelColor))
+            items.append(Item(value, .right(), y, valueSize))
+        }
+        row("电量", reading.level, 36, valueSize: 12)
+        let watts = reading.charge.map { String(format: "%.1f W", abs($0)) } ?? "—"
+        if let duration {
+            row("放电功率", watts, 53)
+            row("预计续航", duration, 70)
+        } else if reading.plugged == true {
+            if !reading.idle, let charge = reading.charge {
+                row(charge > 0 ? "充电功率" : "放电功率", watts, 53)
+            } else {
+                row("电池状态", reading.chargeStatus, 53)
+            }
+        } else {
+            row("电池状态", "未知", 53)
+        }
+        return items
+    }
+
     private var lastChip: ChipPower.Reading?
     private func show(_ live: LivePower, _ chip: ChipPower.Reading?, _ supported: Bool) {
         let reading = PowerReading(data, live)
         typealias Item = StatCard.Item
-        battery?.show(reading.level, [
-            Item(reading.status, .left(), 42.5), Item(reading.temperature.map(Temperature.text) ?? "—", .right(), 42.5),
-            Item(reading.flow, .left(), 68), Item(reading.charge.map { String(format: "%+.1f W", $0) } ?? "—", .right(), 68)])
         if let chip { lastChip = chip }
         let shown = supported ? lastChip : nil
         func watts(_ value: Double?) -> String { value.map { String(format: "%.1f W", $0) } ?? "—" }
@@ -454,9 +592,18 @@ final class PanelController: NSObject {
         for (action, button) in buttons {
             let problem = action.problem
             button.isEnabled = problem == nil
-            button.state = action.isOn ? .on : .off
+            let active = action.isOn
+            button.state = active ? .on : .off
             button.toolTip = problem ?? action.detail
-            if action.hasState { button.setAccessibilityValue(action.isOn ? "已开启" : "已关闭") }
+            if action.hasState { button.setAccessibilityValue(active ? "已开启" : "已关闭") }
+            if action == .hideNotch {
+                let paused = NotchStrip.shared.requested && !active
+                button.title = paused ? "刘海遮罩暂停" : action.title
+                if paused {
+                    button.toolTip = "当前屏幕或菜单栏文字颜色不适合显示遮罩，条件恢复后自动启用。点击取消。"
+                    button.setAccessibilityValue("已暂停，点击取消")
+                }
+            }
         }
     }
 

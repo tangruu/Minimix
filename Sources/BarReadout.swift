@@ -4,7 +4,7 @@ import Cocoa
 /// every few seconds and pauses when the screens sleep or another user is active.
 final class BarReadout {
     static let shared = BarReadout()
-    static let intervals = [2, 3, 5, 10, 30]
+    static let intervals = [1, 2, 3, 5, 10, 30]
     /// Seconds between two readings. The load is the average over the whole interval.
     static var interval: Int {
         get { let saved = prefs.integer(forKey: "BarReadoutInterval"); return intervals.contains(saved) ? saved : 3 }
@@ -12,8 +12,9 @@ final class BarReadout {
     }
     private var timer: Timer?
     private var stats: SystemStats?
-    private var observers: [NSObjectProtocol] = []
-    private var asleep = false
+    // A settings change restarts sampling. Keep preference reads off the timer path.
+    private var active: [Readout] = []
+    private var sampledParts: Set<SystemStats.Part> = []
     private var values: [Setting: String] = [:]
     private var nextMouse = Date.distantPast
     private(set) var ticks = 0
@@ -22,35 +23,34 @@ final class BarReadout {
     private var parts: Set<SystemStats.Part> {
         var parts = Set<SystemStats.Part>()
         for readout in Self.readouts where readout.setting.enabled { if let part = readout.part { parts.insert(part) } }
+        if parts.contains(.fan) && SystemStats.fanlessAir { parts.remove(.fan) }
         return parts
     }
 
+    var needsSampling: Bool { !parts.isEmpty || Setting.barMouse.enabled }
+    var usesSelectedInterval: Bool { !parts.isSubset(of: [.battery, .space]) }
+
     /// Applies the settings. Call after a switch or the interval changes.
     func update() {
-        let wanted = isShown, center = NSWorkspace.shared.notificationCenter
-        if wanted && observers.isEmpty {
-            for (name, sleeps) in [(NSWorkspace.screensDidSleepNotification, true), (NSWorkspace.sessionDidResignActiveNotification, true),
-                                   (NSWorkspace.screensDidWakeNotification, false), (NSWorkspace.sessionDidBecomeActiveNotification, false)] {
-                observers.append(center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in self?.asleep = sleeps; self?.restart() })
-            }
-        } else if !wanted {
-            observers.forEach(center.removeObserver)
-            observers = []
-            asleep = false
-        }
+        MonitorAlerts.shared.configure()
         values = [:]
-        restart()
         showStatus()
+        MenuBarActivity.update()
+        restart()
     }
-    private func restart() {
+    func restart() {
         timer?.invalidate()
         (timer, stats) = (nil, nil)
-        guard isShown, !asleep else { return }
+        active = []
+        sampledParts = []
+        guard isShown, needsSampling, MenuBarActivity.readoutsVisible else { return }
+        active = Self.readouts.filter { $0.setting.enabled }
+        sampledParts = parts
         let stats = SystemStats()
         self.stats = stats
         nextMouse = .distantPast
         // Batteries and free space change slowly, so on their own they need no more than a reading a minute.
-        let interval = parts.isSubset(of: [.battery, .space]) ? 60 : TimeInterval(Self.interval)
+        let interval = usesSelectedInterval ? TimeInterval(Self.interval) : 60
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
         // Lets the system combine wake-ups.
         timer.tolerance = interval * 0.15
@@ -63,12 +63,13 @@ final class BarReadout {
     private func tick() {
         guard let stats else { return }
         ticks += 1
-        if Setting.barMouse.enabled && nextMouse <= Date() { readMouse(stats) }
-        guard !parts.isEmpty else { return }
-        stats.sample(parts) { [weak self] now in
+        if active.contains(where: { $0.setting == .barMouse }) && nextMouse <= Date() { readMouse(stats) }
+        guard !sampledParts.isEmpty else { return }
+        stats.sample(sampledParts) { [weak self] now in
             guard let self, self.stats === stats else { return }
+            MonitorAlerts.shared.process(now)
             var new: [Setting: String] = [:]
-            for readout in Self.readouts where readout.setting.enabled && readout.part != nil { new[readout.setting] = readout.text(now) ?? "—" }
+            for readout in active where readout.part != nil { new[readout.setting] = readout.text(now) ?? "—" }
             new[.barMouse] = values[.barMouse]
             change(to: new)
         }
@@ -77,7 +78,7 @@ final class BarReadout {
     private func readMouse(_ stats: SystemStats) {
         nextMouse = Date().addingTimeInterval(290)
         MouseReader.shared.read { [weak self] in
-            guard let self, self.stats === stats, Setting.barMouse.enabled else { return }
+            guard let self, self.stats === stats, Self.enabled, Setting.barMouse.enabled else { return }
             let mice = Self.mice
             if !mice.contains(where: \.answered) { nextMouse = Date().addingTimeInterval(55) }
             var new = values
@@ -93,9 +94,12 @@ final class BarReadout {
     static var mice: [Mouse] { MouseReader.shared.mice.filter { $0.batteryText != nil } }
     private func change(to new: [Setting: String]) {
         guard new != values else { return }
+        let previous = values
         values = new
-        show()
-        appDelegate.controller?.menuBar?.updatePreview()
+        for readout in active where new[readout.setting] != previous[readout.setting] {
+            if let button = items[readout.setting]?.button { render(readout, on: button) }
+        }
+        appDelegate.controller?.monitorSettings?.updatePreview()
     }
 
     struct Readout {
@@ -124,15 +128,31 @@ final class BarReadout {
         .init(setting: .barDisk, part: .space, name: "Disk", label: "SSD", title: "磁盘可用空间", widest: ["888 GB", "8.8 TB"]) {
             $0.diskFree.map { $0 < 999.5e9 ? String(format: "%.0f GB", $0 / 1e9) : String(format: "%.1f TB", $0 / 1e12) }
         },
-        .init(setting: .barMouse, part: nil, name: "Mouse Battery", label: "MOUSE", title: "鼠标电量", widest: ["100%"]) { _ in nil }]
-    func value(_ setting: Setting) -> String { values[setting] ?? "—" }
+        .init(setting: .barMouse, part: nil, name: "Mouse Battery", label: "MOUSE", title: "鼠标电量", widest: ["100%"]) { _ in nil },
+        .init(setting: .barFan, part: .fan, name: "Fan Speed", label: "RPM", title: "风扇转速", widest: ["30000", "无风扇"]) { now in
+            if SystemStats.fanlessAir { return "无风扇" }
+            return now.fanRPM.map(String.init)
+        }]
+    func value(_ setting: Setting) -> String {
+        if setting == .barFan && SystemStats.fanlessAir { return "无风扇" }
+        return values[setting] ?? "—"
+    }
     private(set) var items: [Setting: NSStatusItem] = [:]
-    var isShown: Bool { Self.readouts.contains { $0.setting.enabled } }
+    // Existing installations already have individual selections and no master preference.
+    static var enabled: Bool {
+        get { prefs.object(forKey: "MenuBarMonitoring") as? Bool ?? readouts.contains { $0.setting.enabled } }
+        set {
+            if newValue && !readouts.contains(where: { $0.setting.enabled }) { Setting.barCPU.set(true) }
+            prefs.set(newValue, forKey: "MenuBarMonitoring")
+        }
+    }
+    var isShown: Bool { Self.enabled && Self.readouts.contains { $0.setting.enabled } }
 
     /// Creates an item when its value is first switched on and only hides it afterwards.
     func show() {
+        let enabled = Self.enabled
         for readout in Self.readouts {
-            guard readout.setting.enabled else {
+            guard enabled, readout.setting.enabled else {
                 if let item = items[readout.setting] { setVisible(item, false) }
                 continue
             }
@@ -144,10 +164,13 @@ final class BarReadout {
                 items[readout.setting] = item
                 return item
             }()
-            item.button?.image = image(readout)
-            item.button?.setAccessibilityLabel(readout.title + " " + value(readout.setting).replacingOccurrences(of: "\n", with: " "))
+            if let button = item.button { render(readout, on: button) }
             setVisible(item, true)
         }
+    }
+    private func render(_ readout: Readout, on button: NSStatusBarButton) {
+        button.image = image(readout)
+        button.setAccessibilityLabel(readout.title + " " + value(readout.setting).replacingOccurrences(of: "\n", with: " "))
     }
     /// The value above its label, as a template image. The width does not depend on the value.
     func image(_ readout: Readout) -> NSImage {

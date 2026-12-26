@@ -46,9 +46,10 @@ guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
       let executable = bundle.executableURL?.resolvingSymlinksInPath() else {
     fail("无法识别构建产物，保留当前进程。")
 }
-let old = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter {
-    // "MiniHub" is the executable name used before the app was renamed.
-    [executable.lastPathComponent, "MiniHub"].contains($0.executableURL?.lastPathComponent)
+// Match the previous build at this exact path even if its bundle identifier changed.
+let old = NSWorkspace.shared.runningApplications.filter {
+    $0.executableURL?.lastPathComponent == executable.lastPathComponent &&
+        ($0.bundleIdentifier == id || $0.executableURL?.resolvingSymlinksInPath() == executable)
 }
 for instance in old where !instance.isTerminated {
     print("正在退出旧版 Minimix，PID \(instance.processIdentifier)")
@@ -63,7 +64,7 @@ NSWorkspace.shared.openApplication(at: url, configuration: .init()) { instance, 
     launched = instance
 }
 guard waitUntil({ launched?.isFinishedLaunching == true }), let app = launched,
-      !app.isTerminated, app.executableURL?.resolvingSymlinksInPath() == executable,
+      !app.isTerminated, app.bundleIdentifier == id, app.executableURL?.resolvingSymlinksInPath() == executable,
       !old.contains(where: { $0.processIdentifier == app.processIdentifier }) else {
     fail("未能确认新版 Minimix 已从构建目录启动。")
 }

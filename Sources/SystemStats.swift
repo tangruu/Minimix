@@ -11,6 +11,7 @@ struct SystemSnapshot {
     var diskName = "磁盘", diskFree: Double?, diskTotal: Double?
     var reading: Double?, writing: Double?
     var memoryUsed: Double?
+    var fanRPM: Int?
     var receiving: Double?, sending: Double?
     var address: String?
     var power: Double?, charge: Double?
@@ -19,9 +20,21 @@ struct SystemSnapshot {
 
 /// Samples only when asked. The panel asks once a second while it is open and drops this object when it closes.
 final class SystemStats {
+    // Apple silicon MacBook Air models may omit even the fan count key.
+    static let fanlessAir: Bool = {
+        #if arch(arm64)
+        let product = IORegistryEntryFromPath(kIOMainPortDefault, "IODeviceTree:/product")
+        guard product != 0 else { return false }
+        defer { IOObjectRelease(product) }
+        guard let name = IORegistryEntryCreateCFProperty(product, "product-name" as CFString, nil, 0)?.takeRetainedValue() as? Data else { return false }
+        return name.starts(with: "MacBook Air".utf8)
+        #else
+        return false
+        #endif
+    }()
     static let chip = text("machdep.cpu.brand_string") ?? "处理器"
     static let gpu: (name: String, cores: Int?) = {
-        let properties = services("IOAccelerator").first
+        let properties = gpuProperties(["model", "gpu-core-count"])
         return (properties?["model"] as? String ?? "图形处理器", properties?["gpu-core-count"] as? Int)
     }()
     private let queue = DispatchQueue(label: "Minimix.SystemStats", qos: .utility)
@@ -35,7 +48,7 @@ final class SystemStats {
     private var slowRead: DispatchTime?
     private var count = 0
 
-    enum Part { case cpu, temperature, gpu, disk, memory, network
+    enum Part { case cpu, temperature, gpu, disk, memory, network, fan
         /// Only for the menu bar: whole-machine power, free space without disk activity, and the battery level.
         case power, space, battery
     }
@@ -50,11 +63,12 @@ final class SystemStats {
         var result = SystemSnapshot()
         defer { count += 1 }
         if parts.contains(.cpu) { result.cpu = cpu() }
-        if parts.contains(.gpu), let load = Self.services("IOAccelerator").first?["PerformanceStatistics"] as? Properties {
+        if parts.contains(.gpu), let load = Self.gpuProperties(["PerformanceStatistics"])?["PerformanceStatistics"] as? Properties {
             func share(_ name: String) -> Double { ((load[name + " Utilization %"] as? NSNumber)?.doubleValue ?? 0) / 100 }
             result.gpu = .init(device: share("Device"), renderer: share("Renderer"), tiler: share("Tiler"))
         }
-        if !parts.isDisjoint(with: [.temperature, .disk, .power]), let smc {
+        if !parts.isDisjoint(with: [.temperature, .disk, .power, .fan]), let smc {
+            if parts.contains(.fan) { result.fanRPM = smc.fanRPM() }
             if parts.contains(.temperature) { result.cpuTemperature = CPUSensor.read(smc) }
             if parts.contains(.power) { result.power = smc.float("PSTR") }
             if parts.contains(.disk) { result.diskTemperature = smc.float("TH0x").flatMap { $0 > 5 && $0 < 110 ? $0 : nil } }
@@ -149,19 +163,32 @@ final class SystemStats {
             return (name, Double(header.ifm_data.ifi_ibytes), Double(header.ifm_data.ifi_obytes))
         }
     }
-    private static func services(_ name: String, key: String? = nil) -> [Properties] {
+    // Some drivers only publish their counters when serializing the entire registry entry.
+    private static func gpuProperties(_ keys: [String]) -> Properties? {
+        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOAccelerator"))
+        guard service != 0 else { return nil }
+        defer { IOObjectRelease(service) }
+        var result = Properties()
+        for key in keys {
+            guard let value = IORegistryEntryCreateCFProperty(service, key as CFString, nil, 0) else {
+                var all: Unmanaged<CFMutableDictionary>?
+                guard IORegistryEntryCreateCFProperties(service, &all, nil, 0) == KERN_SUCCESS else { return nil }
+                return all?.takeRetainedValue() as? Properties
+            }
+            result[key] = value.takeRetainedValue()
+        }
+        return result
+    }
+
+    private static func services(_ name: String, key: String) -> [Properties] {
         var iterator: io_iterator_t = 0
         guard IOServiceGetMatchingServices(kIOMainPortDefault, IOServiceMatching(name), &iterator) == KERN_SUCCESS else { return [] }
         defer { IOObjectRelease(iterator) }
         var result: [Properties] = []
         while case let service = IOIteratorNext(iterator), service != 0 {
             defer { IOObjectRelease(service) }
-            if let key {
-                if let value = IORegistryEntryCreateCFProperty(service, key as CFString, nil, 0)?.takeRetainedValue() as? Properties { result.append(value) }
-            } else {
-                var properties: Unmanaged<CFMutableDictionary>?
-                if IORegistryEntryCreateCFProperties(service, &properties, nil, 0) == KERN_SUCCESS,
-                   let value = properties?.takeRetainedValue() as? Properties { result.append(value) }
+            if let value = IORegistryEntryCreateCFProperty(service, key as CFString, nil, 0)?.takeRetainedValue() as? Properties {
+                result.append(value)
             }
         }
         return result

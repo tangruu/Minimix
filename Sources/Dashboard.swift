@@ -105,16 +105,17 @@ final class VisibleTimer {
 
 final class DashboardView: NSView {
     private(set) var values: [String: NSTextField] = [:]
-    /// What the menu bar panel shows. CPU and GPU also apply to the charts on this page. Unchecked items are not sampled.
-    static let hardwareItems: [(Setting, String)] = [(.cpu, "CPU"), (.gpu, "GPU"), (.disk, "磁盘"), (.memory, "内存"), (.network, "网络"), (.battery, "电池"), (.charger, "功耗")]
+    /// The dashboard and the menu bar panel share this selection.
+    static let hardwareItems: [(Setting, String)] = [(.cpu, "CPU"), (.gpu, "GPU"), (.disk, "磁盘"), (.memory, "内存"), (.network, "网络"), (.battery, "电池"), (.charger, "功耗"), (.fan, "风扇")]
     private(set) var checks: [NSButton] = []
-    private(set) var cpu: StatCard?, gpu: StatCard?
+    private(set) var cards: [Setting: StatCard] = [:]
+    private(set) var parts = Set<SystemStats.Part>()
     private var stats: SystemStats?
     private var timer: VisibleTimer!
     private(set) var ticks = 0, samples = 0
     var refreshing: Bool { timer.running }
-    /// Without charts only the uptime is left, which is shown in minutes.
-    private var interval: TimeInterval { cpu == nil && gpu == nil ? 60 : 1 }
+    /// Uptime and battery level need only minute updates.
+    private var interval: TimeInterval { parts.isSubset(of: [.battery]) ? 60 : 1 }
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 680, height: 604))
@@ -123,7 +124,7 @@ final class DashboardView: NSView {
         title.frame = NSRect(x: 26, y: 553, width: 200, height: 27)
         title.autoresizingMask = [.minYMargin]
         addSubview(title)
-        let rows = MacInfo.rows(), line: CGFloat = 31, height = CGFloat(rows.count) * line + 3
+        let rows = MacInfo.rows(), line: CGFloat = 25, height = CGFloat(rows.count) * line + 3
         let box = NSBox(frame: NSRect(x: 26, y: 545 - height, width: 628, height: height))
         box.boxType = .custom
         box.titlePosition = .noTitle
@@ -137,7 +138,7 @@ final class DashboardView: NSView {
             let y = box.frame.maxY - 2 - CGFloat(index + 1) * line
             let name = NSTextField(labelWithString: row.0)
             name.font = .systemFont(ofSize: 12, weight: .medium)
-            name.frame = NSRect(x: 36, y: y + 6, width: 150, height: 18)
+            name.frame = NSRect(x: 36, y: y + 3, width: 150, height: 18)
             name.autoresizingMask = [.minYMargin]
             addSubview(name)
             let value = NSTextField(labelWithString: row.1)
@@ -145,7 +146,7 @@ final class DashboardView: NSView {
             value.isSelectable = true
             value.lineBreakMode = .byTruncatingTail
             value.setAccessibilityLabel(row.0)
-            value.frame = NSRect(x: 200, y: y + 6, width: 443, height: 18)
+            value.frame = NSRect(x: 200, y: y + 3, width: 443, height: 18)
             value.autoresizingMask = [.width, .minYMargin]
             addSubview(value)
             values[row.0] = value
@@ -163,19 +164,60 @@ final class DashboardView: NSView {
     required init?(coder: NSCoder) { fatalError() }
     override func resizeSubviews(withOldSize oldSize: NSSize) {
         super.resizeSubviews(withOldSize: oldSize)
+        placeChecks()
         placeCards()
     }
+    private func placeChecks() {
+        let step = (bounds.width - 76) / CGFloat(Self.hardwareItems.count)
+        for (index, check) in checks.enumerated() {
+            check.frame = NSRect(x: 38 + CGFloat(index) * step, y: check.frame.minY, width: step, height: 22)
+        }
+    }
     private func placeCards() {
-        // A single card takes the whole width.
-        let cards = [cpu, gpu].compactMap { $0 }, count = CGFloat(cards.count)
-        let top = bounds.height - (604 - 545) - 313 - 12 - 62 - 14, height = min(240, max(120, top - 20)), width = (bounds.width - 52 - 20 * (count - 1)) / count
-        for (index, card) in cards.enumerated() { card.frame = NSRect(x: 26 + CGFloat(index) * (width + 20), y: top - height, width: width, height: height) }
+        let gap: CGFloat = 8
+        let width = (bounds.width - 52 - 3 * gap) / 4
+        let top = (checks.first?.frame.minY ?? 0) - 19
+        for (index, card) in Self.hardwareItems.compactMap({ cards[$0.0] }).enumerated() {
+            card.frame = NSRect(x: 26 + CGFloat(index % 4) * (width + gap),
+                                y: top - 84 - CGFloat(index / 4) * (84 + gap), width: width, height: 84)
+        }
     }
     private func makeCards() {
-        [cpu, gpu].forEach { $0?.removeFromSuperview() }
-        cpu = Setting.cpu.enabled ? .cpu() : nil
-        gpu = Setting.gpu.enabled ? .gpu() : nil
-        [cpu, gpu].compactMap { $0 }.forEach(addSubview)
+        parts.removeAll()
+        for (key, name) in Self.hardwareItems {
+            guard key.enabled else {
+                cards.removeValue(forKey: key)?.removeFromSuperview()
+                continue
+            }
+            let icon: StatCard.Icon
+            switch key {
+            case .fan:
+                if !SystemStats.fanlessAir { parts.insert(.fan) }
+                if cards[key] == nil {
+                    let card = StatCard.fan()
+                    cards[key] = card
+                    addSubview(card)
+                }
+                continue
+            case .cpu: icon = .symbol("cpu"); parts.formUnion([.cpu, .temperature])
+            case .gpu: icon = .chip("GPU"); parts.insert(.gpu)
+            case .disk: icon = .symbol("internaldrive"); parts.insert(.disk)
+            case .memory: icon = .chip("RAM"); parts.insert(.memory)
+            case .network: icon = .symbol("network"); parts.insert(.network)
+            case .battery: icon = .symbol("battery.75percent"); parts.insert(.battery)
+            case .charger: icon = .symbol("bolt"); parts.insert(.power)
+            default: continue
+            }
+            guard cards[key] == nil else { continue }
+            let card = StatCard(name, icon: icon)
+            if key == .cpu || key == .gpu {
+                card.compactChart = true
+                card.chart([("利用率", key == .cpu ? StatCard.blue : StatCard.teal)])
+            }
+            card.show("—", [])
+            cards[key] = card
+            addSubview(card)
+        }
         placeCards()
     }
     private func addChecks(_ top: CGFloat) {
@@ -184,7 +226,7 @@ final class DashboardView: NSView {
         title.frame = NSRect(x: 36, y: top - 20, width: 120, height: 20)
         title.autoresizingMask = [.minYMargin]
         addSubview(title)
-        let note = NSTextField(labelWithString: "勾选的项目显示在监控面板里。CPU 和 GPU 同时显示在下面。")
+        let note = NSTextField(labelWithString: "勾选后在下方和菜单栏监控面板中显示。")
         note.font = .systemFont(ofSize: 11)
         note.textColor = .secondaryLabelColor
         note.alignment = .right
@@ -205,17 +247,17 @@ final class DashboardView: NSView {
             let check = NSButton(checkboxWithTitle: name, target: self, action: #selector(changeHardware(_:)))
             check.state = key.enabled ? .on : .off
             check.tag = index
-            check.frame = NSRect(x: 38 + CGFloat(index) * 76, y: top - 55, width: 74, height: 22)
+            check.frame = NSRect(x: 38, y: top - 55, width: 60, height: 22)
             check.autoresizingMask = [.minYMargin]
             addSubview(check)
             checks.append(check)
         }
+        placeChecks()
     }
     @objc private func changeHardware(_ sender: NSButton) {
         let key = Self.hardwareItems[sender.tag].0
         key.set(sender.state == .on)
         PanelController.shared.rebuild()
-        guard key == .cpu || key == .gpu else { return }
         makeCards()
         timer.interval = interval
         // Start over, so the first value does not cover the time before.
@@ -230,13 +272,38 @@ final class DashboardView: NSView {
         ticks += 1
         let uptime = SystemStats.uptime()
         if values["开机时间"]?.stringValue != uptime { values["开机时间"]?.stringValue = uptime }
-        let parts = Set((cpu == nil ? [] : [.cpu, .temperature]) + (gpu == nil ? [] : [SystemStats.Part.gpu]))
         guard let stats, !parts.isEmpty else { return }
         samples += 1
         stats.sample(parts) { [weak self] now in
             guard let self, self.stats === stats else { return }
-            cpu?.showCPU(now.cpu, now.cpuTemperature)
-            gpu?.showGPU(now.gpu)
+            show(now)
         }
+    }
+
+    private func show(_ now: SystemSnapshot) {
+        typealias Item = StatCard.Item
+        func percent(_ value: Double?) -> String { value.map { String(format: "%.0f%%", $0 * 100) } ?? "—" }
+        func gb(_ bytes: Double?) -> String { bytes.map { String(format: "%.1f GB", $0 / 1_073_741_824) } ?? "—" }
+        if let cpu = cards[.cpu] {
+            let load = now.cpu.map { $0.user + $0.system }
+            cpu.add([load])
+            cpu.show(percent(load), [Item(now.cpuTemperature.map(Temperature.text) ?? "—", .right(), 38)])
+        }
+        if let gpu = cards[.gpu] {
+            gpu.add([now.gpu?.device])
+            gpu.show(percent(now.gpu?.device), [Item("渲染 " + percent(now.gpu?.renderer), .left(9), 38, 10),
+                                              Item("Tiler " + percent(now.gpu?.tiler), .right(9), 38, 10)])
+        }
+        func rates(_ first: String, _ second: String, _ a: Double?, _ b: Double?) -> [Item] {
+            [Item(first, .left(), 42), Item(PanelController.speed(a), .right(), 42),
+             Item(second, .left(), 63), Item(PanelController.speed(b), .right(), 63)]
+        }
+        cards[.disk]?.show(now.diskTemperature.map(Temperature.text) ?? "", rates("读取", "写入", now.reading, now.writing))
+        cards[.network]?.show("", rates("下载", "上传", now.receiving, now.sending))
+        let used = now.memoryUsed.map { $0 / now.memoryTotal }
+        cards[.memory]?.show(percent(used), [Item("已用 " + gb(now.memoryUsed), .center, 37, 10)], bar: used)
+        cards[.battery]?.show(percent(now.charge), [Item("剩余电量", .left(), 37)], bar: now.charge)
+        if parts.contains(.fan) { cards[.fan]?.showFan(now.fanRPM) }
+        cards[.charger]?.show("", [Item(now.power.map { String(format: "%.1f W", $0) } ?? "—", .center, 51, 18, StatCard.accent)])
     }
 }

@@ -34,6 +34,7 @@ final class StatCard: NSView {
     private var trailing = ""
     private var items: [Item] = []
     private var share: Double?
+    var compactChart = false
     private(set) var series: [Series] = []
 
     init(_ title: String, icon: Icon, action: (() -> Void)? = nil) {
@@ -96,6 +97,10 @@ final class StatCard: NSView {
             if width > 0 { NSBezierPath(roundedRect: NSRect(x: 10, y: 50, width: max(8, width), height: 8), xRadius: 4, yRadius: 4).fill() }
         }
         guard !series.isEmpty else { return }
+        if compactChart {
+            drawPlot(NSRect(x: 10, y: 49, width: bounds.width - 20, height: bounds.height - 59))
+            return
+        }
         drawPlot(NSRect(x: 10, y: 50, width: bounds.width - 20, height: bounds.height - 114))
         for (index, item) in series.enumerated() {
             let y = bounds.height - 43 + CGFloat(index) * 13
@@ -178,8 +183,22 @@ final class StatCard: NSView {
     }
 }
 
-/// CPU and GPU cards look the same in the panel and on the dashboard.
+/// Detailed CPU and GPU cards in the menu bar panel.
 extension StatCard {
+    static func fan() -> StatCard {
+        let card = StatCard("风扇", icon: .symbol("fanblades"))
+        card.showFan(nil)
+        return card
+    }
+
+    func showFan(_ rpm: Int?) {
+        if let rpm {
+            show("", [Item("\(rpm) RPM", .center, 52, 15, Self.accent)])
+        } else {
+            show("", [Item(SystemStats.fanlessAir ? "无风扇" : "暂无读数", .center, 52, 12, .secondaryLabelColor)])
+        }
+    }
+
     static func cpu(_ action: (() -> Void)? = nil) -> StatCard {
         let card = StatCard("CPU", icon: .symbol("cpu"), action: action)
         card.chart([("用户", blue), ("系统", red), ("闲置", plot)])

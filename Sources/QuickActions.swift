@@ -4,11 +4,10 @@ import IOKit.pwr_mgt
 /// The round buttons in the menu bar panel. Everything here acts on click. Only 保持亮屏, 锁定Dock and 隐藏刘海 keep
 /// working after the panel closes, and only while they are switched on.
 enum QuickAction: String, CaseIterable {
-    case lowPower, dark, awake, saver, cleanScreen, cleanKeys, hideDesktop, hideDock, hideNotch, hideMenuBar, lockDock
+    case dark, awake, saver, cleanScreen, cleanKeys, hideDesktop, hideDock, hideNotch, hideMenuBar, lockDock
 
     var title: String {
         switch self {
-        case .lowPower: return "省电模式"
         case .dark: return "深色模式"
         case .awake: return "保持亮屏"
         case .saver: return "进入屏保"
@@ -23,7 +22,6 @@ enum QuickAction: String, CaseIterable {
     }
     var symbol: String {
         switch self {
-        case .lowPower: return "bolt.fill"
         case .dark: return "circle.lefthalf.filled"
         case .awake: return "lock.open.display"
         case .saver: return "play.display"
@@ -38,7 +36,6 @@ enum QuickAction: String, CaseIterable {
     }
     var detail: String {
         switch self {
-        case .lowPower: return "切换低电量模式，需要输入管理员密码"
         case .dark: return "切换系统的深色和浅色外观"
         case .awake: return "防止屏幕因闲置而关闭，退出 Minimix 后失效"
         case .saver: return "立即启动屏幕保护程序"
@@ -54,7 +51,6 @@ enum QuickAction: String, CaseIterable {
     /// Actions without a state just run.
     var isOn: Bool {
         switch self {
-        case .lowPower: return ProcessInfo.processInfo.isLowPowerModeEnabled
         case .dark: return SystemSwitch.dark
         case .awake: return KeepAwake.shared.isOn
         case .hideDesktop: return SystemSwitch.desktopHidden
@@ -72,18 +68,17 @@ enum QuickAction: String, CaseIterable {
         case .dark: return SystemSwitch.canSetDark ? nil : "这个系统版本不支持"
         case .hideDock: return SystemSwitch.canHideDock ? nil : "这个系统版本不支持"
         case .hideMenuBar: return SystemSwitch.canHideMenuBar ? nil : "这个系统版本不支持"
-        case .hideNotch: return isOn || NotchStrip.shared.available ? nil : "当前没有使用带刘海的内建屏幕"
+        case .hideNotch: return NotchStrip.shared.requested || NotchStrip.shared.available ? nil : "当前没有使用带刘海的内建屏幕"
         case .lockDock: return isOn || NSScreen.screens.count > 1 ? nil : "只有一台显示器时不需要"
         default: return nil
         }
     }
     /// The panel closes first for actions that take over the screen or open another window.
-    var closesPanel: Bool { [.lowPower, .saver, .cleanScreen, .cleanKeys].contains(self) }
+    var closesPanel: Bool { [.saver, .cleanScreen, .cleanKeys].contains(self) }
 
     func run() {
         let on = !isOn
         switch self {
-        case .lowPower: SystemSwitch.setLowPower(on)
         case .dark: SystemSwitch.setDark(on)
         case .awake: KeepAwake.shared.set(on)
         case .saver: NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Library/CoreServices/ScreenSaverEngine.app"))
@@ -187,16 +182,6 @@ enum SystemSwitch {
         CFPreferencesSetAppValue(icons, on as CFBoolean, windows)
         CFPreferencesAppSynchronize(windows)
     }
-
-    /// macOS only lets administrators change this. The system asks for the password. Minimix never sees it.
-    static func setLowPower(_ on: Bool) {
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
-        process.arguments = ["-e", "do shell script \"/usr/bin/pmset -a lowpowermode \(on ? 1 : 0)\" with prompt \"Minimix 需要管理员权限来\(on ? "开启" : "关闭")低电量模式。\" with administrator privileges"]
-        process.standardOutput = FileHandle.nullDevice
-        process.standardError = FileHandle.nullDevice
-        try? process.run()
-    }
 }
 
 final class KeepAwake {
@@ -226,34 +211,51 @@ final class NotchStrip: NSObject {
         override func constrainFrameRect(_ frame: NSRect, to screen: NSScreen?) -> NSRect { frame }
     }
     private(set) var strip: NSWindow?
-    private var observer: NSObjectProtocol?
+    private var observers: [(NotificationCenter, NSObjectProtocol)] = []
+    private var pending: DispatchWorkItem?
     private var watched: [NSKeyValueObservation] = []
-    private(set) var isOn = false
+    private(set) var requested = false
+    var isOn: Bool {
+        guard requested, let screen = find(), let strip, strip.isVisible, strip.isOnActiveSpace else { return false }
+        return strip.screen == screen && strip.frame == area(on: screen) && !hasDarkText
+    }
     var available: Bool { find() != nil }
+    static let changed = Notification.Name("MinimixNotchStripChanged")
 
     func restore() { if prefs.bool(forKey: Self.key) { set(true) } }
     func set(_ on: Bool) {
-        prefs.set(on, forKey: Self.key)
-        isOn = on
-        if let observer { NotificationCenter.default.removeObserver(observer) }
-        observer = nil
+        if prefs.bool(forKey: Self.key) != on { prefs.set(on, forKey: Self.key) }
+        requested = on
+        observers.forEach { $0.0.removeObserver($0.1) }
+        observers.removeAll()
+        pending?.cancel()
+        pending = nil
         watched = []
         guard on else { update(); return }
-        // Opening the lid, another resolution or a new arrangement.
-        observer = NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main) { [weak self] _ in
-            self?.update()
-            // The menu bar settles a moment later.
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { self?.watch() }
+        let workspace = NSWorkspace.shared.notificationCenter
+        for (center, name) in [(NotificationCenter.default, NSApplication.didChangeScreenParametersNotification),
+                               (workspace, NSWorkspace.activeSpaceDidChangeNotification),
+                               (workspace, NSWorkspace.screensDidWakeNotification),
+                               (workspace, NSWorkspace.sessionDidBecomeActiveNotification)] {
+            let token = center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.watch()
+                self?.itemsChanged()
+            }
+            observers.append((center, token))
         }
-        update()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.watch() }
+        watch()
+        itemsChanged()
     }
-    /// macOS picks light or dark menu bar text from the desktop picture. There is one status item window for each display.
-    /// Menu bar items came or went.
-    func itemsChanged() { if isOn { DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.watch() } } }
-    private func watch() {
-        watched = []
-        guard isOn else { return }
+    // Rebind after macOS finishes replacing the status windows.
+    func itemsChanged() {
+        guard requested else { return }
+        pending?.cancel()
+        let work = DispatchWorkItem { [weak self] in self?.watch() }
+        pending = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1, execute: work)
+    }
+    func watch() {
+        guard requested else { return }
         watched = bars.map { $0.observe(\.effectiveAppearance) { [weak self] _, _ in DispatchQueue.main.async { self?.update() } } }
         update()
     }
@@ -264,17 +266,22 @@ final class NotchStrip: NSObject {
         let bar = bars.first { $0.screen == screen }
         return !(bar?.effectiveAppearance ?? item.button?.effectiveAppearance ?? NSApp.effectiveAppearance).isDark
     }
+    private func area(on screen: NSScreen) -> NSRect {
+        let height = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
+        return NSRect(x: screen.frame.minX, y: screen.frame.maxY - height, width: screen.frame.width, height: height)
+    }
     private func update() {
-        guard isOn, let screen = find(), !hasDarkText else {
+        defer { NotificationCenter.default.post(name: Self.changed, object: self) }
+        guard requested, let screen = find(), !hasDarkText else {
             strip?.close()
             strip = nil
             return
         }
-        let height = max(screen.safeAreaInsets.top, screen.frame.maxY - screen.visibleFrame.maxY)
-        let area = NSRect(x: screen.frame.minX, y: screen.frame.maxY - height, width: screen.frame.width, height: height)
+        let area = area(on: screen)
         if strip == nil {
             let window = Strip(contentRect: area, styleMask: .borderless, backing: .buffered, defer: false)
             window.isReleasedWhenClosed = false
+            window.canHide = false
             window.backgroundColor = .black
             window.hasShadow = false
             window.ignoresMouseEvents = true
@@ -287,8 +294,8 @@ final class NotchStrip: NSObject {
         strip?.orderFrontRegardless()
     }
     func toggle() {
-        set(!isOn)
-        guard isOn, hasDarkText else { return }
+        set(!requested)
+        guard requested, hasDarkText else { return }
         let alert = NSAlert()
         alert.messageText = "当前墙纸下暂不显示黑色背景"
         alert.informativeText = "这张墙纸让菜单栏使用深色文字，放在黑底上会看不清。换成较深的墙纸后，黑色背景会自动出现。"

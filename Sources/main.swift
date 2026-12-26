@@ -3,14 +3,14 @@ import IOKit
 
 let prefs = UserDefaults.standard
 enum Setting: String, CaseIterable {
-    case clock, date, weekday, seconds, fullDay, battery, charger, cpu, gpu, disk, memory, network, barTemperature, barCPU, barGPU, barMemory, barNetwork, barPower, barBattery, barDisk, barMouse
+    case clock, date, weekday, seconds, fullDay, battery, charger, cpu, gpu, disk, memory, network, fan, barFan, barTemperature, barCPU, barGPU, barMemory, barNetwork, barPower, barBattery, barDisk, barMouse
     /// Menu bar readouts are off until chosen.
     var isReadout: Bool { rawValue.hasPrefix("bar") }
     var enabled: Bool { prefs.bool(forKey: "display." + rawValue) }
     func set(_ value: Bool) { prefs.set(value, forKey: "display." + rawValue) }
 }
 for option in Setting.allCases {
-    prefs.register(defaults: ["display." + option.rawValue: option != .seconds && !option.isReadout])
+    prefs.register(defaults: ["display." + option.rawValue: option != .clock && option != .seconds && option != .fan && !option.isReadout])
 }
 
 let formatter = DateFormatter()
@@ -155,6 +155,62 @@ func connectToPanel(_ item: NSStatusItem) {
     item.button?.setAccessibilityHelp("打开监控面板")
 }
 
+// Screen sleep and fast user switching can overlap. Resume only when both have ended.
+enum MenuBarActivity {
+    private static var observers: [NSObjectProtocol] = []
+    private static var pauses: Set<Notification.Name> = []
+    private static var visibilityObservers: [NSObjectProtocol] = []
+    private static var clockWindow: NSWindow?
+    private static var readoutWindows: [NSWindow] = []
+
+    // Status items stay installed while macOS slides the menu bar offscreen.
+    // The clock and the readouts may also be occluded independently.
+    static var clockVisible: Bool {
+        pauses.isEmpty && clockWindow?.occlusionState.contains(.visible) == true
+    }
+    static var readoutsVisible: Bool {
+        pauses.isEmpty && readoutWindows.contains { $0.occlusionState.contains(.visible) }
+    }
+    private static func visibilityChanged() {
+        if clockVisible != (clockTimer != nil) { restartClock() }
+        if (readoutsVisible && BarReadout.shared.needsSampling) != BarReadout.shared.running { BarReadout.shared.restart() }
+    }
+
+    static func update() {
+        let center = NSWorkspace.shared.notificationCenter
+        let bar = BarReadout.shared
+        let clock = Setting.clock.enabled ? item.button?.window : nil
+        let windows = bar.isShown ? BarReadout.readouts.compactMap {
+            $0.setting.enabled ? bar.items[$0.setting]?.button?.window : nil
+        } : []
+        if clock !== clockWindow || windows != readoutWindows {
+            visibilityObservers.forEach(NotificationCenter.default.removeObserver)
+            clockWindow = clock
+            readoutWindows = windows
+            visibilityObservers = ([clock].compactMap { $0 } + windows).map { window in
+                NotificationCenter.default.addObserver(forName: NSWindow.didChangeOcclusionStateNotification,
+                                                        object: window, queue: .main) { _ in visibilityChanged() }
+            }
+        }
+        guard Setting.clock.enabled || bar.isShown else {
+            observers.forEach(center.removeObserver)
+            observers.removeAll()
+            pauses.removeAll()
+            return
+        }
+        guard observers.isEmpty else { return }
+        for (pause, resume) in [(NSWorkspace.screensDidSleepNotification, NSWorkspace.screensDidWakeNotification),
+                                (NSWorkspace.sessionDidResignActiveNotification, NSWorkspace.sessionDidBecomeActiveNotification)] {
+            for name in [pause, resume] {
+                observers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in
+                    if name == pause { pauses.insert(pause) } else { pauses.remove(pause) }
+                    visibilityChanged()
+                })
+            }
+        }
+    }
+}
+
 var clockTimer: Timer?
 private var clockObservers: [(NotificationCenter, NSObjectProtocol)] = []
 private func observeClock(_ enabled: Bool) {
@@ -168,14 +224,6 @@ private func observeClock(_ enabled: Bool) {
         (NSWorkspace.shared.notificationCenter, NSWorkspace.didWakeNotification),
         (.default,.NSSystemClockDidChange), (.default,.NSSystemTimeZoneDidChange)
     ]
-    // Nobody sees the clock while the screens are off or another user is active.
-    let workspace = NSWorkspace.shared.notificationCenter
-    for (name,pauses) in [(NSWorkspace.screensDidSleepNotification,true),(NSWorkspace.sessionDidResignActiveNotification,true),
-                          (NSWorkspace.screensDidWakeNotification,false),(NSWorkspace.sessionDidBecomeActiveNotification,false)] {
-        clockObservers.append((workspace,workspace.addObserver(forName:name,object:nil,queue:.main) { _ in
-            if pauses { clockTimer?.invalidate(); clockTimer = nil } else { scheduleClock() }
-        }))
-    }
     for (center,name) in events {
         let token = center.addObserver(forName:name,object:nil,queue:.main) { _ in
             scheduleClock()
@@ -187,19 +235,22 @@ private func observeClock(_ enabled: Bool) {
 func refresh() {
     guard Setting.clock.enabled else { return }
     item.button?.title = timeString(for:.main, at:Date())
-    appDelegate.controller?.menuBar?.updatePreview()
+    appDelegate.controller?.clockSettings?.updatePreview()
 }
 func scheduleClock() {
+    observeClock(Setting.clock.enabled)
+    configureFormat()
+    if !Setting.clock.enabled { item.button?.title = "" }
+    showStatus()
+    // Give a newly enabled variable-width item a title before observing its window.
+    if Setting.clock.enabled && item.button?.title.isEmpty == true { refresh() }
+    MenuBarActivity.update()
+    restartClock()
+}
+private func restartClock() {
     clockTimer?.invalidate()
     clockTimer = nil
-    configureFormat()
-    observeClock(Setting.clock.enabled)
-    guard Setting.clock.enabled else {
-        item.button?.title = ""
-        showStatus()
-        return
-    }
-    showStatus()
+    guard Setting.clock.enabled && MenuBarActivity.clockVisible else { return }
     refresh()
     let interval: TimeInterval = Setting.seconds.enabled ? 1 : 60
     let next = (floor(Date().timeIntervalSince1970 / interval) + 1) * interval

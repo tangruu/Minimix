@@ -82,8 +82,11 @@ final class ChipPower {
         guard !wanted.isEmpty else { return nil }
         dictionary["IOReportChannels"] = NSMutableArray(array: wanted)
         var subscribed: Unmanaged<CFMutableDictionary>?
-        guard let subscription = library.subscribe(nil, all, &subscribed, 0, nil)?.takeRetainedValue(),
-              let channels = subscribed?.takeUnretainedValue() else { return nil }
+        // IOReportCreateSubscription returns two owned references. Consume both
+        // before checking for failure, including any partial result.
+        let subscription = library.subscribe(nil, all, &subscribed, 0, nil)?.takeRetainedValue()
+        let channels = subscribed?.takeRetainedValue()
+        guard let subscription, let channels else { return nil }
         return Session(subscription: subscription, channels: channels)
     }
     private func sample() -> CFDictionary? {

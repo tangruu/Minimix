@@ -100,7 +100,9 @@ final class PowerView: NSView {
 
     init() {
         super.init(frame: NSRect(x: 0, y: 0, width: 680, height: 604))
-        timer = VisibleTimer(changed: { if !$0 { ChipPower.shared.endSteps("page") } }, tick: { [weak self] in self?.tick() })
+        timer = VisibleTimer(changed: { [weak self] visible in
+            if visible { self?.start() } else { self?.stop() }
+        }, tick: { [weak self] in self?.tick() })
         let title = NSTextField(labelWithString: "电源与功耗")
         title.font = .systemFont(ofSize: 20, weight: .semibold)
         title.frame = NSRect(x: 26, y: 553, width: 200, height: 27)
@@ -157,10 +159,10 @@ final class PowerView: NSView {
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
-        if window == nil { stop() } else { start() }
+        timer.attach(window)
     }
     private func start() {
-        guard source == nil, let window else { return }
+        guard source == nil, window != nil else { return }
         let context = Unmanaged.passUnretained(self).toOpaque()
         source = IOPSNotificationCreateRunLoopSource({ context in
             guard let context else { return }
@@ -168,14 +170,13 @@ final class PowerView: NSView {
         }, context)?.takeRetainedValue()
         if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
         refresh()
-        timer.attach(window)
     }
     private func stop() {
         if let source { CFRunLoopSourceInvalidate(source) }
         source = nil
-        timer.attach(nil)
+        ChipPower.shared.endSteps("page")
     }
-    deinit { if let source { CFRunLoopSourceInvalidate(source) } }
+    deinit { if refreshing { stop() } }
     private func tick() {
         ticks += 1
         ChipPower.shared.step("page") { [weak self] reading, supported, live in
@@ -188,7 +189,7 @@ final class PowerView: NSView {
     }
 
     /// Reads the battery and charger again. Live values keep coming from the timer.
-    @objc func refresh() {
+    private func refresh() {
         data = readBattery()
         gauge = data["UpdateTime"] as? Int
         show(PowerReading(data, live))

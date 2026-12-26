@@ -96,5 +96,11 @@ final class AboutWindow: NSWindow, NSWindowDelegate {
         NSWorkspace.shared.open(url)
     }
     override func cancelOperation(_ sender: Any?) { performClose(sender) }
-    func windowWillClose(_ notification: Notification) { appDelegate.about = nil }
+    func windowWillClose(_ notification: Notification) {
+        // AppKit can retain a closed key window. Drop its controls and icon immediately.
+        makeFirstResponder(nil)
+        contentView = nil
+        delegate = nil
+        appDelegate.about = nil
+    }
 }

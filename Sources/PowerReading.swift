@@ -4,6 +4,7 @@ import Foundation
 struct PowerReading {
     let available: Bool
     let plugged: Bool?
+    let chargeStatus: String
     let status: String
     let level: String
     /// Battery current in mA. Positive while charging.
@@ -27,11 +28,14 @@ struct PowerReading {
         }
         available = !data.isEmpty
         plugged = data["ExternalConnected"] as? Bool
-        if data["IsCharging"] as? Bool == true { status = "充电中" }
-        else if plugged == false { status = "电池供电" }
-        else if data["FullyCharged"] as? Bool == true { status = "已充满" }
-        else if plugged == true { status = "已接电，未充电" }
-        else { status = "状态未知" }
+        let charging = data["IsCharging"] as? Bool == true
+        let full = data["FullyCharged"] as? Bool == true
+        if charging { chargeStatus = "充电中" }
+        else if plugged == false { chargeStatus = "电池供电" }
+        else if full { chargeStatus = "已充满" }
+        else if plugged == true { chargeStatus = "未充电" }
+        else { chargeStatus = "状态未知" }
+        status = plugged == true && !charging && !full ? "已接电，未充电" : chargeStatus
         if let now = data["CurrentCapacity"] as? Double, let max = data["MaxCapacity"] as? Double, max > 0 {
             level = String(format: "%.0f%%", min(100, Swift.max(0, now * 100 / max)))
         } else { level = "—" }

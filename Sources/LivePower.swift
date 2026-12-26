@@ -35,6 +35,32 @@ final class SMC {
               let value = call(5, key, size: 4)?[48..<52].withUnsafeBytes({ $0.loadUnaligned(as: Float.self) }) else { return nil }
         return value.isFinite && value >= 0 && value < 1000 ? Double(value) : nil
     }
+    // Only the first fan's actual speed. Cache the format for this SMC connection.
+    private lazy var fanFormat: String? = {
+        guard let info = call(9, "F0Ac") else { return nil }
+        let type = String(decoding: info[32..<36].reversed(), as: UTF8.self)
+        guard (type == "flt " && info[28] == 4) || (type == "fpe2" && info[28] == 2) else { return nil }
+        return type
+    }()
+
+    static func rpm(_ bytes: ArraySlice<UInt8>, format: String) -> Int? {
+        let value: Double
+        switch (format, bytes.count) {
+        case ("flt ", 4): value = Double(bytes.withUnsafeBytes { $0.loadUnaligned(as: Float.self) })
+        case ("fpe2", 2): value = Double(bytes.reduce(0) { ($0 << 8) | Int($1) }) / 4
+        default: return nil
+        }
+        guard value.isFinite, (0...30000).contains(value) else { return nil }
+        return Int(value.rounded())
+    }
+
+    func fanRPM() -> Int? {
+        guard let format = fanFormat else { return nil }
+        let size: UInt8 = format == "flt " ? 4 : 2
+        guard let bytes = call(5, "F0Ac", size: size) else { return nil }
+        return Self.rpm(bytes[48..<(48 + Int(size))], format: format)
+    }
+
     /// All keys with a prefix. Keys are sorted, so a binary search avoids listing every one.
     func keys(_ prefix: String) -> [String] {
         guard let count = call(5, "#KEY", size: 4)?[48..<52].reduce(0, { $0 << 8 | Int($1) }) else { return [] }

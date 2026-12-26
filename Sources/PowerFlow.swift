@@ -19,6 +19,8 @@ final class PowerFlow: NSView {
 
     init() {
         super.init(frame: .zero)
+        wantsLayer = true
+        layerContentsRedrawPolicy = .onSetNeedsDisplay
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
         setAccessibilityLabel(message)
@@ -80,7 +82,47 @@ final class PowerFlow: NSView {
 
     private func thickness(_ watts: Double) -> CGFloat { watts < 0.005 ? 0 : max(1.5, thickest * CGFloat(watts / picture.total)) }
 
-    override func draw(_ dirtyRect: NSRect) {
+    // Keep the live chart out of the scroll view's shared drawing surface.
+    // Only the current image is retained, sized to the chart at the display scale.
+    override var wantsUpdateLayer: Bool { true }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        let changed = frame.size != newSize
+        super.setFrameSize(newSize)
+        if changed { needsDisplay = true }
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        needsDisplay = true
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        needsDisplay = true
+    }
+
+    override func updateLayer() {
+        guard let layer else { return }
+        let scale = window?.backingScaleFactor ?? layer.contentsScale
+        let width = Int(ceil(bounds.width * scale)), height = Int(ceil(bounds.height * scale))
+        guard width > 0, height > 0,
+              let context = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8,
+                                      bytesPerRow: 0, space: CGColorSpaceCreateDeviceRGB(),
+                                      bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+            layer.contents = nil
+            return
+        }
+        context.translateBy(x: 0, y: CGFloat(height))
+        context.scaleBy(x: scale, y: -scale)
+        NSGraphicsContext.saveGraphicsState()
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: context, flipped: true)
+        effectiveAppearance.performAsCurrentDrawingAppearance { drawChart() }
+        NSGraphicsContext.restoreGraphicsState()
+        layer.contents = context.makeImage()
+    }
+
+    private func drawChart() {
         guard !picture.middle.isEmpty else {
             let text = [NSAttributedString.Key.font: NSFont.systemFont(ofSize: 13), .foregroundColor: NSColor.secondaryLabelColor]
             (message as NSString).draw(at: NSPoint(x: 0, y: bounds.midY - 8), withAttributes: text)

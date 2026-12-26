@@ -10,7 +10,7 @@ struct InputApp {
         var results = [String: InputApp]()
         func add(_ url: URL) {
             guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
-                  id != Bundle.main.bundleIdentifier, id != "local.tangru.beijingclock",
+                  id != Bundle.main.bundleIdentifier,
                   bundle.object(forInfoDictionaryKey: "LSBackgroundOnly") as? Bool != true,
                   bundle.object(forInfoDictionaryKey: "LSUIElement") as? Bool != true else { return }
             let name = fm.displayName(atPath: url.path)
