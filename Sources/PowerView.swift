@@ -152,7 +152,7 @@ final class PowerView: NSView {
         fill(note, in: content)
         content.setCustomSpacing(5, after: chart)
         content.setCustomSpacing(14, after: note)
-        add("电池", "battery.75percent", rows(["电量", "电流", "电压", "温度", "循环次数"].map(tile), 5, 8), to: content)
+        add("电池", "battery.75percent", rows(["电量", "电流", "电压", "电池温度", "循环次数"].map(tile), 5, 8), to: content)
         fill(device, in: content)
     }
     required init?(coder: NSCoder) { fatalError() }
@@ -170,6 +170,12 @@ final class PowerView: NSView {
         }, context)?.takeRetainedValue()
         if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
         refresh()
+        if !data.isEmpty {
+            BatteryHealth.onLoad { [weak self] in
+                guard let self, refreshing else { return }
+                show(PowerReading(data, live))
+            }
+        }
     }
     private var generation = 0
     private func stop() {
@@ -200,11 +206,11 @@ final class PowerView: NSView {
     }
     func show(_ power: PowerReading) {
         flow.show(power, chip)
-        tiles["循环次数"]?.set(power.cycles.map { "\($0) 次" }, power.ratedCycles.flatMap { $0 > 0 ? "设计 \($0) 次" : nil } ?? "累计")
+        tiles["循环次数"]?.set(BatteryHealth.current.cycleText, "电池健康 " + BatteryHealth.current.capacityText)
         tiles["电量"]?.set(power.level, power.status)
         tiles["电流"]?.set(power.current.map { String(format: "%.0f mA", abs($0)) }, power.flow)
         tiles["电压"]?.set(power.voltage.map { String(format: "%.2f V", $0) }, "电池端")
-        tiles["温度"]?.set(power.temperature.map(Temperature.text), "电池")
+        tiles["电池温度"]?.set(power.temperature.map(Temperature.text), "理想 15–35°C")
     }
     /// For checking layouts with fixed data.
     func show(_ power: PowerReading, chip: PowerFlow.Chip) {

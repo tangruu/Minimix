@@ -468,6 +468,10 @@ final class PanelController: NSObject {
 
     private func startMonitor() {
         if battery != nil {
+            BatteryHealth.onLoad { [weak self, weak battery] in
+                guard let self, let battery, self.battery === battery else { return }
+                showBattery(PowerReading(data))
+            }
             batterySource = IOPSNotificationCreateRunLoopSource({ _ in
                 let panel = PanelController.shared
                 guard panel.battery != nil else { return }
@@ -542,10 +546,10 @@ final class PanelController: NSObject {
     private func showBattery(_ reading: PowerReading) {
         guard let battery else { return }
         let duration = remaining.text(plugged: reading.plugged)
-        battery.show(reading.temperature.map(Temperature.text) ?? "—", Self.batteryItems(reading, duration: duration))
+        battery.show(reading.temperature.map(Temperature.text) ?? "—", Self.batteryItems(reading, duration: duration, health: BatteryHealth.current))
     }
 
-    static func batteryItems(_ reading: PowerReading, duration: String?) -> [StatCard.Item] {
+    static func batteryItems(_ reading: PowerReading, duration: String?, health: BatteryHealth) -> [StatCard.Item] {
         typealias Item = StatCard.Item
         var items = [Item]()
         func row(_ name: String, _ value: String, _ y: CGFloat, valueSize: CGFloat = 11) {
@@ -553,19 +557,13 @@ final class PanelController: NSObject {
             items.append(Item(value, .right(), y, valueSize))
         }
         row("电量", reading.level, 36, valueSize: 12)
-        let watts = reading.charge.map { String(format: "%.1f W", abs($0)) } ?? "—"
         if let duration {
-            row("放电功率", watts, 53)
-            row("预计续航", duration, 70)
-        } else if reading.plugged == true {
-            if !reading.idle, let charge = reading.charge {
-                row(charge > 0 ? "充电功率" : "放电功率", watts, 53)
-            } else {
-                row("电池状态", reading.chargeStatus, 53)
-            }
+            row("预计续航", duration, 53)
         } else {
-            row("电池状态", "未知", 53)
+            row("电池状态", reading.plugged == true ? reading.chargeStatus : "未知", 53)
         }
+        items.append(Item("循环 " + health.cycleText, .left(), 70, 11))
+        items.append(Item("健康 " + health.capacityText, .right(), 70, 11))
         return items
     }
 
@@ -635,9 +633,7 @@ final class PanelController: NSObject {
     }
     @objc private func showMore(_ sender: NSButton) {
         let menu = NSMenu()
-        for (title, action, key) in [("设置…", #selector(settingsItem), ","), ("关于 Minimix", #selector(aboutItem), "")] {
-            menu.addItem(withTitle: title, action: action, keyEquivalent: key).target = self
-        }
+        menu.addItem(withTitle: "设置…", action: #selector(settingsItem), keyEquivalent: ",").target = self
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Minimix", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         showingMenu = true
@@ -645,9 +641,4 @@ final class PanelController: NSObject {
         showingMenu = false
     }
     @objc private func settingsItem() { openSettings() }
-    @objc private func aboutItem() {
-        close()
-        NSApp.activate(ignoringOtherApps: true)
-        appDelegate.showAbout()
-    }
 }

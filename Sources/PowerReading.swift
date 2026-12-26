@@ -16,8 +16,6 @@ struct PowerReading {
     let inputAmps: Double?
     let wall: Double?
     let system: Double?
-    let cycles: Int?
-    let ratedCycles: Int?
     /// The battery is neither charging nor discharging enough to show.
     let idle: Bool
 
@@ -59,8 +57,6 @@ struct PowerReading {
         let still: Bool
         if let current, let voltage { still = abs(voltage * current / 1000) < 0.05 } else { still = false }
         idle = still
-        cycles = data["CycleCount"] as? Int
-        ratedCycles = data["DesignCycleCount9C"] as? Int
         let load = live.system ?? number(telemetry?["SystemLoad"], 1000)
         system = plugged == true && still && live.input ?? 0 > 0 ? live.input : load
     }

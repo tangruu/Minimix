@@ -163,7 +163,7 @@ final class DashboardView: NSView {
         }
         addChecks(box.frame.minY - 12)
         makeCards()
-        timer = VisibleTimer(every: interval, changed: { [weak self] visible in self?.stats = visible ? SystemStats() : nil }, tick: { [weak self] in self?.tick() })
+        timer = VisibleTimer(every: interval, changed: { [weak self] visible in self?.setSampling(visible) }, tick: { [weak self] in self?.tick() })
     }
     required init?(coder: NSCoder) { fatalError() }
     override func resizeSubviews(withOldSize oldSize: NSSize) {
@@ -265,7 +265,24 @@ final class DashboardView: NSView {
         makeCards()
         timer.interval = interval
         // Start over, so the first value does not cover the time before.
-        if stats != nil { stats = SystemStats(); tick() }
+        if stats != nil { setSampling(true); tick() }
+    }
+    private func setSampling(_ visible: Bool) {
+        stats = visible ? SystemStats() : nil
+        guard let stats, parts.contains(.battery) else { return }
+        BatteryHealth.onLoad { [weak self, weak stats] in
+            guard let self, let stats, self.stats === stats else { return }
+            showBattery()
+        }
+    }
+    private var lastCharge: Double?
+    private func showBattery() {
+        guard let card = cards[.battery] else { return }
+        card.show(lastCharge.map { String(format: "%.0f%%", $0 * 100) } ?? "—", [
+            .init("剩余电量", .left(), 37),
+            .init("电池健康", .left(), 70, 11, .secondaryLabelColor),
+            .init(BatteryHealth.current.capacityText, .right(), 70)
+        ], bar: lastCharge)
     }
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
@@ -306,7 +323,8 @@ final class DashboardView: NSView {
         cards[.network]?.show("", rates("下载", "上传", now.receiving, now.sending))
         let used = now.memoryUsed.map { $0 / now.memoryTotal }
         cards[.memory]?.show(percent(used), [Item("已用 " + gb(now.memoryUsed), .center, 37, 10)], bar: used)
-        cards[.battery]?.show(percent(now.charge), [Item("剩余电量", .left(), 37)], bar: now.charge)
+        lastCharge = now.charge
+        showBattery()
         if parts.contains(.fan) { cards[.fan]?.showFan(now.fanRPM) }
         cards[.charger]?.show("", [Item(now.power.map { String(format: "%.1f W", $0) } ?? "—", .center, 51, 18, StatCard.accent)])
     }

@@ -239,6 +239,7 @@ private func restartClock() {
     RunLoop.main.add(timer, forMode:.common)
     clockTimer = timer
 }
+BatteryHealth.loadAtLaunch()
 inputManager.configure()
 connectToPanel(item)
 HotKey.all.forEach { $0.restore() }

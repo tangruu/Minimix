@@ -295,23 +295,35 @@ import Cocoa
         check(estimate(true, 150) == nil && queries == 2)
         check(estimate(false, 151) == "约 2 小时" && queries == 3)
         var data: Properties = ["ExternalConnected": true, "InstantAmperage": 0, "Voltage": 12000, "Temperature": 3250, "CurrentCapacity": 73.0, "MaxCapacity": 100.0]
+        let report = #"{"SPPowerDataType":[{"_name":"spbattery_information","sppower_battery_health_info":{"sppower_battery_cycle_count":46,"sppower_battery_health_maximum_capacity":"89%"}}]}"#
+        let snapshot = BatteryHealth.parse(Data(report.utf8))!
+        check(snapshot.maximumCapacity == 89 && snapshot.cycles == 46)
+        let partial = BatteryHealth.parse(Data(report.replacingOccurrences(of: "89%", with: "101%").utf8))
+        check(partial?.maximumCapacity == nil && partial?.cycles == 46)
+        check(BatteryHealth.parse(Data("{}".utf8)) == nil)
+        var health = BatteryHealth(cycles: nil, maximumCapacity: 89)
         func rows(_ duration: String? = nil) -> [String] {
-            let cells = PanelController.batteryItems(PowerReading(data), duration: duration)
-            check(cells.count == (duration == nil ? 4 : 6) && cells[2].y == 53 && cells[1].color == .labelColor && cells[1].y == 36 && cells[1].size == 12)
+            let cells = PanelController.batteryItems(PowerReading(data), duration: duration, health: health)
+            check(cells.count == 6 && cells[4].y == 70 && cells[2].y == 53 && cells[1].color == .labelColor && cells[1].y == 36 && cells[1].size == 12)
             return cells.map(\.text)
         }
-        check(rows() == ["电量", "73%", "电池状态", "未充电"])
+        check(rows() == ["电量", "73%", "电池状态", "未充电", "循环 —", "健康 89%"])
+        health = BatteryHealth(cycles: 0, maximumCapacity: 89)
+        check(rows()[4] == "循环 0 次")
+        health = snapshot
+        data["CycleCount"] = 47 // Later live readings must not replace the startup count.
+        check(rows()[4] == "循环 46 次")
         data["FullyCharged"] = true
-        check(rows().last == "已充满")
+        check(rows()[3] == "已充满")
         data["IsCharging"] = true
         data["InstantAmperage"] = 1000
-        check(rows().suffix(2) == ["充电功率", "12.0 W"])
+        check(rows().prefix(4) == ["电量", "73%", "电池状态", "充电中"])
         data["ExternalConnected"] = false
         data["IsCharging"] = false
         data["InstantAmperage"] = -500
-        check(rows("约 2 小时").suffix(4) == ["放电功率", "6.0 W", "预计续航", "约 2 小时"])
+        check(rows("约 2 小时") == ["电量", "73%", "预计续航", "约 2 小时", "循环 46 次", "健康 89%"])
         data.removeValue(forKey: "ExternalConnected")
-        check(rows().suffix(2) == ["电池状态", "未知"])
+        check(rows()[3] == "未知")
         print("PASS battery rows and 60-second estimate limit across power changes")
     }
 
