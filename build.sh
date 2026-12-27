@@ -25,7 +25,7 @@ touch "$app"
 echo "已构建 Minimix，构建时间 $built"
 
 # An ordinary open can reactivate a previous process with the same bundle ID.
-swift - "$PWD/$app" <<'SWIFT'
+swift - "$PWD/$app" "${1:-}" <<'SWIFT'
 import AppKit
 
 func fail(_ message: String) -> Never {
@@ -41,7 +41,7 @@ func waitUntil(_ ready: () -> Bool) -> Bool {
     return true
 }
 
-let url = URL(fileURLWithPath: CommandLine.arguments.last!).resolvingSymlinksInPath()
+let url = URL(fileURLWithPath: CommandLine.arguments[1]).resolvingSymlinksInPath()
 guard let bundle = Bundle(url: url), let id = bundle.bundleIdentifier,
       let executable = bundle.executableURL?.resolvingSymlinksInPath() else {
     fail("无法识别构建产物，保留当前进程。")
@@ -59,7 +59,9 @@ guard waitUntil({ old.allSatisfy { $0.isTerminated } }) else {
     fail("等待旧版退出超时，未强制结束进程。")
 }
 var launched: NSRunningApplication?
-NSWorkspace.shared.openApplication(at: url, configuration: .init()) { instance, error in
+let configuration = NSWorkspace.OpenConfiguration()
+if CommandLine.arguments.last == "--window-switcher" { configuration.arguments = ["--window-switcher"] }
+NSWorkspace.shared.openApplication(at: url, configuration: configuration) { instance, error in
     guard let instance else { fail(error?.localizedDescription ?? "新版启动失败。") }
     launched = instance
 }

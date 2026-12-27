@@ -4,12 +4,13 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 mode=${1:-simulate}
 [[ "$mode" == simulate || "$mode" == real ]] || exit 2
+source Tests/preferences.sh
 mkdir -p build
 dir=$(mktemp -d build/lock.XXXXXXXX)
 app="$dir/Minimix.app"
 mkdir -p "$app/Contents/MacOS"
 cp Resources/Info.plist "$app/Contents/"
-plutil -replace CFBundleIdentifier -string "local.minimix.measure.$(uuidgen)" "$app/Contents/Info.plist"
+configure_test_preferences measure "$app/Contents/Info.plist"
 sed 's/^app.run()$/LockMeasure.start(); app.run()/' Sources/main.swift > "$dir/main.swift"
 grep -q '^LockMeasure.start()' "$dir/main.swift"
 files=()

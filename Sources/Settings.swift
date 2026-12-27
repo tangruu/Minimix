@@ -36,7 +36,7 @@ enum AppStyle {
 
 /// WindowServer blurs the pixels behind the window before AppKit draws its contents.
 /// The private entry points are optional. Fall back to a full-strength AppKit material.
-private enum WindowBlur {
+enum WindowBlur {
     private typealias Connection = @convention(c) () -> Int32
     private typealias SetRadius = @convention(c) (Int32, Int32, Int32) -> Int32
     private static let connection: Connection? = symbol("CGSMainConnectionID", "SLSMainConnectionID")
@@ -154,6 +154,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let login = event?.paramDescriptor(forKeyword: AEKeyword(keyAEPropData))?.enumCodeValue == OSType(keyAELaunchedAsLogInItem)
         if !login {
             showSettings()
+            if CommandLine.arguments.contains("--window-switcher") {
+                controller?.select(.switcher)
+            }
         }
     }
     private func installCommands() {
@@ -267,9 +270,9 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     var dashboard: DashboardView?
     var features: FeaturesView?
     var devices: DevicesView?
-    enum Page: Int, CaseIterable { case dashboard, general, clock, monitor, input, power, devices, features }
+    enum Page: Int, CaseIterable { case dashboard, general, clock, monitor, input, switcher, power, devices, features }
     let pages = [("仪表盘","gauge.with.dots.needle.50percent"),("通用设置","gearshape"),("双时区时钟","clock"),("性能监控","waveform.path.ecg"),
-                 ("自动切换输入法","keyboard"),("电源与功耗","bolt"),("外接设备","cable.connector"),("功能管理","square.grid.2x2")]
+                 ("自动切换输入法","keyboard"),("多窗口切换","rectangle.on.rectangle"),("电源与功耗","bolt"),("外接设备","cable.connector"),("功能管理","square.grid.2x2")]
     func select(_ page:Page) { sidebar.selectRowIndexes(IndexSet(integer:page.rawValue),byExtendingSelection:false) }
     init() {
         let win = Self.spareFrame ?? NSWindow(contentRect:NSRect(x:0,y:0,width:870,height:604),
@@ -362,7 +365,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
     func tableView(_ tableView: NSTableView, rowViewForRow row: Int) -> NSTableRowView? { SidebarRow() }
     func numberOfRows(in tableView:NSTableView) -> Int { pages.count }
     func tableView(_ tableView:NSTableView, viewFor column:NSTableColumn?, row:Int) -> NSView? {
-        SidebarCell(pages[row].0,pages[row].1,[NSColor.systemIndigo,.systemGray,.systemBlue,.systemPurple,.systemTeal,.systemGreen,.systemPink,.systemOrange][row])
+        SidebarCell(pages[row].0,pages[row].1,[NSColor.systemIndigo,.systemGray,.systemBlue,.systemPurple,.systemTeal,.systemCyan,.systemGreen,.systemPink,.systemOrange][row])
     }
     func tableViewSelectionDidChange(_ notification:Notification) {
         if let page = Page(rawValue:sidebar.selectedRow) { display(page) }
@@ -388,6 +391,8 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, NSTableV
             let pane = GeneralView()
             general = pane
             view = pane
+        case .switcher:
+            view = WindowSwitcherSettings()
         case .power:
             let pane = PowerView()
             power = pane
@@ -485,12 +490,17 @@ final class GeneralView: NSView {
             ("关闭主窗口时",popup(["后台运行","退出程序","每次询问"],"CloseBehavior",#selector(changeClose(_:)))),
             ("温度单位",popup(["°C","°F"],Temperature.key,#selector(changeUnit(_:)))),
             ("菜单栏面板主题",popup(["GoldenGate","跟随外观","浅色","深色"],"PanelAppearance",#selector(changePanel(_:)))),
-            ("快捷键呼出/关闭监控面板",ShortcutButton(.panel))])
+            ("快捷键呼出/关闭监控面板",ShortcutButton(.panel)),
+            ("系统权限",NSButton(title:"权限管理…",target:self,action:#selector(permissions)))])
         opacity.target = self
         opacity.action = #selector(changeOpacity)
         syncLogin()
         syncOpacity()
     }
+    @objc private func permissions() {
+        if let window { PermissionGuide.present(on: window) }
+    }
+
     /// One tall card with the general options.
     private func general(_ rows:[(String,NSControl)]) {
         let step:CGFloat = 49, height = CGFloat(rows.count)*step+6

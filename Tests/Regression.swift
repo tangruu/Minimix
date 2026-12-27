@@ -66,7 +66,7 @@ import Cocoa
         let views = descendants(content)
         let guide = views.compactMap { $0 as? PermissionGuide }.first!
         let buttons = guide.subviews.compactMap { $0 as? NSButton }
-        check(buttons.count == 4 && buttons.allSatisfy { guide.bounds.contains($0.frame) })
+        check(buttons.count == 6 && buttons.allSatisfy { guide.bounds.contains($0.frame) })
         check(buttons.first?.title != "检查中…")
         PermissionGuide.presentIfNeeded(on: parent, bundle: installed)
         check(parent.attachedSheet === sheet)
@@ -142,6 +142,10 @@ import Cocoa
         let event = NSEvent.keyEvent(with: .keyDown, location: .zero,
             modifierFlags: [.command, .control, .option, .shift], timestamp: 0, windowNumber: 0,
             context: nil, characters: "k", charactersIgnoringModifiers: "k", isARepeat: false, keyCode: 40)!
+        check(WindowSwitcher.wrapped(-1, count: 4) == 3)
+        check(WindowSwitcher.wrapped(5, count: 4) == 1)
+        check(WindowSwitcher.wrapped(0, count: 0) == 0)
+        check(!WindowSwitcher.enabled && !HotKey.windows.registered)
         let panel = HotKey.panel, awake = HotKey.actions[.awake]!
         check(panel.set(event) && panel.title != nil)
         check(!awake.set(event) && awake.title == nil)
@@ -150,6 +154,17 @@ import Cocoa
         panel.clear()
         check(panel.title == nil && awake.set(event))
         awake.clear()
+        check(HotKey.windows.set(event) && !HotKey.windows.registered)
+        WindowSwitcher.enabled = true
+        HotKey.windows.restore()
+        check(HotKey.windows.registered && !panel.set(event))
+        SessionActivity.shared.handle(SessionActivity.locked)
+        check(!HotKey.windows.registered)
+        SessionActivity.shared.handle(SessionActivity.unlocked)
+        check(HotKey.windows.registered)
+        WindowSwitcher.enabled = false
+        HotKey.windows.clear()
+        check(!HotKey.windows.registered && !HotKey.windows.reverseRegistered)
         for _ in 0..<10 {
             KeepAwake.shared.set(true)
             check(KeepAwake.shared.isOn)
@@ -692,7 +707,7 @@ import Cocoa
         await wait(0.1)
         check(c.general != nil && !dash.refreshing)
         general(c.general!)
-        check(c.sidebar.numberOfRows == 8)
+        check(c.sidebar.numberOfRows == MainWindowController.Page.allCases.count)
         c.select(.clock)
         check(c.monitorSettings == nil)
         await clockPage(c.clockSettings!)

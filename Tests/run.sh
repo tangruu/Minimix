@@ -2,6 +2,7 @@
 # Run from a logged-in macOS desktop. This opens and closes test windows.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Tests/preferences.sh
 mkdir -p build
 dir=$(mktemp -d build/tests.XXXXXXXX)
 app="$dir/MinimixTests.app"
@@ -9,7 +10,7 @@ mkdir -p "$app/Contents/MacOS"
 info="$app/Contents/Info.plist"
 cp Resources/Info.plist "$info"
 plutil -replace CFBundleExecutable -string MinimixTests "$info"
-plutil -replace CFBundleIdentifier -string "local.minimix.tests.$(uuidgen)" "$info"
+configure_test_preferences tests "$info"
 plutil -replace CFBundleVersion -string "$(date +%Y%m%d.%H%M)" "$info"
 # Install the tests immediately before the normal AppKit event loop.
 sed 's/^app.run()$/Regression.start(); app.run()/' Sources/main.swift > "$dir/main.swift"

@@ -13,33 +13,46 @@ final class PermissionGuide: NSView {
         let roots = FileManager.default.urls(for: .applicationDirectory, in: [.localDomainMask, .userDomainMask])
         guard roots.contains(where: { bundle.standardizedFileURL.path.hasPrefix($0.standardizedFileURL.path + "/") }) else { return }
 
+        present(on: parent, initial: true)
+    }
+
+    static var accessibilityAllowed: Bool { AXIsProcessTrusted() }
+    static var captureAllowed: Bool { CGPreflightScreenCaptureAccess() }
+
+    static func present(on parent: NSWindow, initial: Bool = false, message: String? = nil,
+                        completion: (() -> Void)? = nil) {
+        guard parent.attachedSheet == nil else { return }
         let alert = NSAlert()
-        alert.messageText = "设置 Minimix"
-        alert.informativeText = "以下功能按需开启。未授权不影响其他功能，以后也可以在使用时设置。"
+        alert.messageText = initial ? "设置 Minimix" : "权限管理"
+        alert.informativeText = message ?? "以下功能按需开启。未授权不影响其他功能，以后也可以在使用时设置。"
         alert.accessoryView = PermissionGuide()
-        alert.addButton(withTitle: "继续使用")
-        alert.addButton(withTitle: "跳过")
+        alert.addButton(withTitle: initial ? "继续使用" : "完成")
+        if initial { alert.addButton(withTitle: "跳过") }
         alert.beginSheetModal(for: parent) { _ in
-            prefs.set(true, forKey: completedKey)
+            if initial { prefs.set(true, forKey: completedKey) }
+            appDelegate.controller?.general?.syncLogin()
+            completion?()
         }
     }
 
+    private let capture = NSButton()
     private let notifications = NSButton(), login = NSButton(), accessibility = NSButton(), input = NSButton()
     private let note = NSTextField(wrappingLabelWithString: "")
     private var requesting = false
     private var generation = 0
 
     init() {
-        super.init(frame: NSRect(x: 0, y: 0, width: 400, height: 244))
+        super.init(frame: NSRect(x: 0, y: 0, width: 400, height: 306))
         let rows: [(String, String, NSButton, Selector)] = [
             ("横幅通知", "性能指标超过阈值时提醒", notifications, #selector(allowNotifications)),
             ("登录时启动", "登录 Mac 后在后台启动", login, #selector(allowLogin)),
-            ("辅助功能", "清洁键盘时拦截更多系统快捷键", accessibility, #selector(allowAccessibility)),
+            ("辅助功能", "切换单个窗口、清洁键盘时拦截快捷键", accessibility, #selector(allowAccessibility)),
+            ("屏幕录制", "为多窗口切换获取静态缩略图", capture, #selector(allowCapture)),
             ("输入监控", "部分罗技鼠标读取电量和 DPI 时需要", input, #selector(allowInput))
         ]
         for (index, row) in rows.enumerated() {
             let (title, help, button, action) = row
-            let y = 198 - CGFloat(index) * 50
+            let y = 260 - CGFloat(index) * 50
             let name = NSTextField(labelWithString: title)
             name.font = .systemFont(ofSize: 13, weight: .medium)
             name.frame = NSRect(x: 0, y: y + 22, width: 260, height: 19)
@@ -57,7 +70,12 @@ final class PermissionGuide: NSView {
             addSubview(detail)
             addSubview(button)
         }
-        note.frame = NSRect(x: 0, y: 0, width: 400, height: 43)
+        let locate = NSButton(title: "定位应用", target: self, action: #selector(reveal))
+        locate.frame = NSRect(x: 276, y: 11, width: 124, height: 30)
+        locate.toolTip = Bundle.main.bundlePath
+        addSubview(locate)
+        note.stringValue = "已开启但未生效？请核对系统设置中添加的是否为当前运行的 Minimix。"
+        note.frame = NSRect(x: 0, y: 0, width: 268, height: 55)
         note.font = .systemFont(ofSize: 12)
         note.textColor = .secondaryLabelColor
         addSubview(note)
@@ -76,7 +94,9 @@ final class PermissionGuide: NSView {
     }
 
     @objc private func refresh() {
-        let trusted = AXIsProcessTrusted()
+        let trusted = Self.accessibilityAllowed
+        let recording = Self.captureAllowed
+        update(capture, recording ? "已允许" : "授权…", enabled: !recording)
         update(accessibility, trusted ? "已允许" : "授权…", enabled: !trusted)
         let listening = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
         update(input, listening ? "已允许" : "授权…", enabled: !listening)
@@ -134,6 +154,18 @@ final class PermissionGuide: NSView {
         } catch { note.stringValue = error.localizedDescription }
         refresh()
     }
+    @objc private func reveal() {
+        NSWorkspace.shared.activateFileViewerSelecting([Bundle.main.bundleURL])
+    }
+
+    @objc private func allowCapture() {
+        if !CGRequestScreenCaptureAccess() {
+            note.stringValue = "允许屏幕录制后，可能需要重新启动 Minimix。"
+            NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture")!)
+        }
+        refresh()
+    }
+
     @objc private func allowAccessibility() {
         _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
         NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")!)

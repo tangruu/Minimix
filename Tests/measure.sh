@@ -2,6 +2,7 @@
 # Launch one optimized test copy per scenario, with one foreground panel at a time.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+source Tests/preferences.sh
 mkdir -p build
 dir=$(mktemp -d build/measure.XXXXXXXX)
 echo "Logs in $dir"
@@ -19,7 +20,7 @@ measure_group() {
         mkdir -p "$app/Contents/MacOS"
         info="$app/Contents/Info.plist"
         cp Resources/Info.plist "$info"
-        plutil -replace CFBundleIdentifier -string "local.minimix.measure.$(uuidgen)" "$info"
+        configure_test_preferences measure "$info"
         cp "$dir/Minimix" "$app/Contents/MacOS/Minimix"
         codesign --force --sign - "$app"
         "$app/Contents/MacOS/Minimix" --background "$name" >"$dir/$name.log" 2>&1 &

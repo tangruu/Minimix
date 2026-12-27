@@ -105,7 +105,7 @@ final class CleaningMode: NSObject {
 
     /// With Accessibility permission, volume, brightness and system shortcuts are blocked too.
     private func block() {
-        guard AXIsProcessTrusted() else { return }
+        guard PermissionGuide.accessibilityAllowed else { return }
         let types: [UInt32] = [CGEventType.keyDown.rawValue, CGEventType.keyUp.rawValue, CGEventType.flagsChanged.rawValue, 14]
         tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .defaultTap,
                                 eventsOfInterest: types.reduce(0) { $0 | CGEventMask(1) << $1 }, callback: { _, _, _, _ in nil }, userInfo: nil)
@@ -115,7 +115,8 @@ final class CleaningMode: NSObject {
     }
     @objc private func authorize() {
         end()
-        _ = AXIsProcessTrustedWithOptions([kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary)
+        appDelegate.showSettings()
+        if let parent = appDelegate.controller?.window { PermissionGuide.present(on: parent) }
     }
 
     private func message() -> NSView {
@@ -132,8 +133,8 @@ final class CleaningMode: NSObject {
             let counter = text("\(remaining) 秒后自动恢复", 18, 0.8)
             counters.append(counter)
             views = [text("键盘已暂停，可以开始清洁", 32, 1), counter, button]
-            if !AXIsProcessTrusted() {
-                let more = NSButton(title: "授权“辅助功能”以屏蔽所有按键…", target: self, action: #selector(authorize))
+            if !PermissionGuide.accessibilityAllowed {
+                let more = NSButton(title: "前往权限管理开启辅助功能…", target: self, action: #selector(authorize))
                 more.isBordered = false
                 more.contentTintColor = .white
                 views += [text("音量、亮度等功能键和部分系统快捷键仍会生效。电源键始终有效。", 13, 0.7), more]

@@ -52,6 +52,14 @@ final class SessionActivity: NSObject {
             PanelController.shared.close()
             MouseReader.shared.cancelPending()
         }
+        if WindowSwitcher.enabled {
+            if paused {
+                WindowSwitcher.dismiss()
+                HotKey.windows.unregister()
+            } else {
+                HotKey.windows.restore()
+            }
+        }
         inputManager.configure()
         MenuBarActivity.visibilityChanged()
         NotificationCenter.default.post(name: Self.changed, object: self)
