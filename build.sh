@@ -1,8 +1,35 @@
 #!/bin/bash
 set -euo pipefail
 cd "$(dirname "$0")"
-app=build/Minimix.app
-icons=build/AppIcon.iconset
+out=build
+case "${1:-}" in
+    --release) out=build/release ;;
+    ""|--window-switcher) ;;
+    *) echo "用法：bash build.sh [--release | --window-switcher]" >&2; exit 2 ;;
+esac
+if (( $# > 1 )); then echo "构建选项不能组合使用。" >&2; exit 2; fi
+app="$out/Minimix.app"
+icons="$out/AppIcon.iconset"
+if [[ -L "$out" || -L "$app" || -L "$icons" ]]; then
+    echo "构建输出路径不能是符号链接：$out" >&2
+    exit 1
+fi
+
+# Opt in per checkout. A missing or expired configured certificate must not
+# silently change the identity that macOS uses for privacy permissions.
+identity=-
+if [[ ${1:-} != --release ]] && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+    configured=$(git config --local --get minimix.developmentIdentity || true)
+    if [[ -n "$configured" ]]; then
+        if ! security find-identity -v -p codesigning | awk -v id="$configured" '
+            $2 == id && $3 == "\"Apple" && $4 == "Development:" { found = 1 }
+            END { exit !found }'; then
+            echo "本仓库配置的 Apple Development 证书不可用，请检查登录钥匙串。" >&2
+            exit 1
+        fi
+        identity=$configured
+    fi
+fi
 
 # The version number is set in Resources/Info.plist. Each build also carries its build time.
 built=$(date +%Y%m%d.%H%M)
@@ -17,12 +44,17 @@ iconutil -c icns "$icons" -o "$app/Contents/Resources/AppIcon.icns"
 swiftc -O -target "$(uname -m)-apple-macos14.0" -module-name Minimix Sources/*.swift -o "$app/Contents/MacOS/Minimix"
 cp Resources/Info.plist "$app/Contents/"
 plutil -replace CFBundleVersion -string "$built" "$app/Contents/Info.plist"
-codesign --force --sign - "$app"
+codesign --force --sign "$identity" "$app"
 codesign --verify --strict "$app"
 # Notify Finder when rebuilding an existing bundle in place.
 touch "$app"
 "$app/Contents/MacOS/Minimix" --check
-echo "已构建 Minimix，构建时间 $built"
+echo "已构建 ${app}，构建时间 $built"
+
+# A release shares the bundle ID with the daily app. Never enter its restart path.
+if [[ ${1:-} == --release ]]; then
+    exit 0
+fi
 
 # An ordinary open can reactivate a previous process with the same bundle ID.
 swift - "$PWD/$app" "${1:-}" <<'SWIFT'

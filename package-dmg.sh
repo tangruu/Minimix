@@ -1,11 +1,20 @@
 #!/bin/bash
-# Package the signed output of bash build.sh without modifying an installed app.
+# Only package the isolated output of bash build.sh --release.
 set -euo pipefail
 cd "$(dirname "$0")"
-app="$PWD/build/Minimix.app"
+app="$PWD/build/release/Minimix.app"
+if [[ -L build/release || -L "$app" || ! -x "$app/Contents/MacOS/Minimix" ]]; then
+    echo "未找到独立发布包，请先运行 bash build.sh --release。" >&2
+    exit 1
+fi
 version=$(plutil -extract CFBundleShortVersionString raw -o - Resources/Info.plist)
 test "$version" = "$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")"
 codesign --verify --strict --deep "$app"
+signature=$(codesign -dv --verbose=4 "$app" 2>&1)
+if ! grep -qx 'Signature=adhoc' <<< "$signature"; then
+    echo "当前发布流程仅打包临时签名版本，请先用 bash build.sh --release 构建发布包。" >&2
+    exit 1
+fi
 "$app/Contents/MacOS/Minimix" --check
 
 work=$(mktemp -d "$PWD/build/dmg.XXXXXXXX")

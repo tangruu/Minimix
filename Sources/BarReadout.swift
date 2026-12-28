@@ -14,21 +14,22 @@ final class BarReadout {
     private var stats: SystemStats?
     // A settings change restarts sampling. Keep preference reads off the timer path.
     private var active: [Readout] = []
-    private var sampledParts: Set<SystemStats.Part> = []
+    private(set) var sampledParts: Set<SystemStats.Part> = []
     private var values: [Setting: String] = [:]
     private var nextMouse = Date.distantPast
     private(set) var ticks = 0
     var running: Bool { timer != nil }
 
-    private var parts: Set<SystemStats.Part> {
-        var parts = Set<SystemStats.Part>()
-        for readout in Self.readouts where readout.setting.enabled { if let part = readout.part { parts.insert(part) } }
+    private func parts(for visible: [Readout]) -> Set<SystemStats.Part> {
+        var parts = MonitorAlerts.shared.parts
+        parts.formUnion(visible.compactMap(\.part))
         if parts.contains(.fan) && SystemStats.fanlessAir { parts.remove(.fan) }
         return parts
     }
 
-    var needsSampling: Bool { !parts.isEmpty || Setting.barMouse.enabled }
-    var usesSelectedInterval: Bool { !parts.isSubset(of: [.battery, .space]) }
+    var configuredParts: Set<SystemStats.Part> {
+        parts(for: Self.enabled ? Self.readouts.filter(\.setting.enabled) : [])
+    }
 
     /// Applies the settings. Call after a switch or the interval changes.
     func update() {
@@ -38,19 +39,28 @@ final class BarReadout {
         MenuBarActivity.update()
         restart()
     }
-    func restart() {
+    func alertsChanged() {
+        MonitorAlerts.shared.configure()
+        restart(onlyIfChanged: true)
+    }
+
+    func restart(onlyIfChanged: Bool = false) {
+        // Occlusion suspends display work only. A paused session suspends both consumers.
+        let visible = MenuBarActivity.readoutsVisible && Self.enabled ? Self.readouts.filter(\.setting.enabled) : []
+        let requested: Set<SystemStats.Part> = SessionActivity.shared.paused ? [] : parts(for: visible)
+        if onlyIfChanged, requested == sampledParts, active.elementsEqual(visible, by: { $0.setting == $1.setting }) { return }
         timer?.invalidate()
         (timer, stats) = (nil, nil)
-        active = []
-        sampledParts = []
-        guard isShown, needsSampling, MenuBarActivity.readoutsVisible else { return }
-        active = Self.readouts.filter { $0.setting.enabled }
-        sampledParts = parts
+        layouts.removeAll()
+        recentIcons.removeAll()
+        active = visible
+        sampledParts = requested
+        guard !requested.isEmpty || visible.contains(where: { $0.setting == .barMouse }) else { return }
         let stats = SystemStats()
         self.stats = stats
         nextMouse = .distantPast
         // Batteries and free space change slowly, so on their own they need no more than a reading a minute.
-        let interval = usesSelectedInterval ? TimeInterval(Self.interval) : 60
+        let interval = requested.isSubset(of: [.battery, .space]) ? 60 : TimeInterval(Self.interval)
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
         // Lets the system combine wake-ups.
         timer.tolerance = interval * 0.15
@@ -58,7 +68,7 @@ final class BarReadout {
         self.timer = timer
         tick()
         // The load and network rates need a second sample. Take it early once.
-        if !parts.isDisjoint(with: [.cpu, .network]) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in if self?.stats === stats { self?.tick() } } }
+        if !requested.isDisjoint(with: [.cpu, .network]) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in if self?.stats === stats { self?.tick() } } }
     }
     private func tick() {
         guard let stats else { return }
@@ -68,6 +78,7 @@ final class BarReadout {
         stats.sample(sampledParts) { [weak self] now in
             guard let self, self.stats === stats else { return }
             MonitorAlerts.shared.process(now)
+            guard !active.isEmpty else { return }
             var new: [Setting: String] = [:]
             for readout in active where readout.part != nil { new[readout.setting] = readout.text(now) ?? "—" }
             new[.barMouse] = values[.barMouse]
@@ -99,7 +110,6 @@ final class BarReadout {
         for readout in active where new[readout.setting] != previous[readout.setting] {
             if let button = items[readout.setting]?.button { render(readout, on: button) }
         }
-        appDelegate.controller?.monitorSettings?.updatePreview()
     }
 
     struct Readout {
@@ -186,20 +196,65 @@ final class BarReadout {
         all.isTemplate = true
         return all
     }
+    // Keep only the current layout per item. Mouse labels can change on reconnect.
+    private var layouts: [Setting: IconLayout] = [:]
+    private var recentIcons: [Setting: [(text: String, image: NSImage)]] = [:]
+
     private func image(_ readout: Readout, _ value: String, _ label: String) -> NSImage {
-        func style(_ size: CGFloat) -> [NSAttributedString.Key: Any] { [.font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium), .foregroundColor: NSColor.black] }
-        let two = label.isEmpty, large = style(two ? 9 : 11), small = style(two ? 9 : 8.5)
-        let lines = two ? value.components(separatedBy: "\n") : [value, label]
-        let width = (readout.widest.map { ceil(($0 as NSString).size(withAttributes: large).width) } + [ceil((label as NSString).size(withAttributes: small).width)]).max() ?? 0
-        let image = NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
-            for (text, style, y) in zip(lines, zip([large, small], two ? [10.5, 0.5] : [9, 0.5])).map({ ($0, $1.0, $1.1) }) {
-                let size = (text as NSString).size(withAttributes: style)
-                // Rates line up on the right, single values are centered.
-                (text as NSString).draw(at: NSPoint(x: two && lines.count > 1 ? width - size.width : (width - size.width) / 2, y: y), withAttributes: style)
-            }
-            return true
+        let key = readout.setting
+        let reuse = key == .barTemperature || key == .barCPU || key == .barGPU || key == .barMemory
+        if reuse, let hit = recentIcons[key]?.first(where: { $0.text == value }) { return hit.image }
+        let layout: IconLayout
+        if let cached = layouts[key], cached.label == label {
+            layout = cached
+        } else {
+            layout = IconLayout(readout, label)
+            layouts[key] = layout
         }
-        image.isTemplate = true
+        let image = layout.image(value)
+        if reuse {
+            // Short, bounded history for recurring integer readings. Never cache network rates.
+            if recentIcons[key]?.count == 4 { recentIcons[key]?.removeFirst() }
+            recentIcons[key, default: []].append((value, image))
+        }
         return image
+    }
+
+    private struct IconLayout {
+        let label: String
+        let width: CGFloat
+        let labelX: CGFloat
+        let style: [NSAttributedString.Key: Any]
+        let caption: [NSAttributedString.Key: Any]
+
+        init(_ readout: Readout, _ label: String) {
+            func attributes(_ size: CGFloat) -> [NSAttributedString.Key: Any] {
+                [.font: NSFont.monospacedDigitSystemFont(ofSize: size, weight: .medium), .foregroundColor: NSColor.black]
+            }
+            let large = attributes(label.isEmpty ? 9 : 11)
+            let small = label.isEmpty ? large : attributes(8.5)
+            let labelWidth = (label as NSString).size(withAttributes: small).width
+            self.label = label
+            style = large
+            caption = small
+            width = readout.widest.reduce(ceil(labelWidth)) { max($0, ceil(($1 as NSString).size(withAttributes: large).width)) }
+            labelX = (width - labelWidth) / 2
+        }
+
+        func image(_ value: String) -> NSImage {
+            let lines = label.isEmpty ? value.components(separatedBy: "\n") : [value]
+            let text = lines[0] as NSString
+            let textWidth = text.size(withAttributes: style).width
+            let x = lines.count > 1 ? width - textWidth : (width - textWidth) / 2
+            let second = (lines.count > 1 ? lines[1] : label) as NSString
+            let secondX = label.isEmpty ? width - second.size(withAttributes: caption).width : labelX
+            let image = NSImage(size: NSSize(width: width, height: 22), flipped: false) { _ in
+                text.draw(at: NSPoint(x: x, y: label.isEmpty ? 10.5 : 9), withAttributes: style)
+                second.draw(at: NSPoint(x: secondX, y: 0.5), withAttributes: caption)
+                return true
+            }
+            image.isTemplate = true
+            return image
+        }
     }
 }

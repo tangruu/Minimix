@@ -170,7 +170,7 @@ enum MenuBarActivity {
     }
     static func visibilityChanged() {
         if clockVisible != (clockTimer != nil) { restartClock() }
-        if (readoutsVisible && BarReadout.shared.needsSampling) != BarReadout.shared.running { BarReadout.shared.restart() }
+        BarReadout.shared.restart(onlyIfChanged: true)
     }
 
     static func update() {

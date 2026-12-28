@@ -28,7 +28,7 @@
 
 ## 安装与上手
 
-需要 **macOS 14 或更高版本**。当前本地构建使用临时签名，未经过 Developer ID 签名和公证，其他 Mac 可能限制启动。
+需要 **macOS 14 或更高版本**。当前发布包使用临时签名，未经过 Developer ID 签名和公证，其他 Mac 可能限制启动。
 
 1. 打开 DMG，将 **Minimix** 拖入“应用程序”，再从那里启动。
 2. 首次启动时按需设置横幅通知、登录时启动、辅助功能、屏幕录制和输入监控。可跳过，以后到「通用设置 → 权限管理」调整。
@@ -71,13 +71,11 @@
 
 ### 性能监控与超标提醒
 
-菜单栏读数默认关闭。开启后可在页面顶部预览，选择 CPU 温度、CPU、GPU、内存、网速、系统功耗、电池电量、磁盘可用空间、鼠标电量或风扇转速。关闭显示会保留选项。
+菜单栏读数默认关闭。开启后可选择 CPU 温度、CPU、GPU、内存、网速、系统功耗、电池电量、磁盘可用空间、鼠标电量或风扇转速。关闭显示会保留选项。
 
-<img src="Assets/Screenshots/performance.png" width="780" alt="性能监控设置，顶部预览菜单栏读数，下方可选刷新间隔和超标提醒">
+菜单栏显示和超标提醒可分别设置。例如，菜单栏只显示 CPU 温度时，也可以在“超标提醒”里把内存占用率设为 **90%**，勾选该项并允许系统通知。超过阈值只提醒一次，回落到阈值或以下后才会重新触发。
 
-例如，要在 CPU 温度超过 **40°C** 时收到提醒，先勾选“CPU 温度”，再在“超标提醒”中启用对应项目、设定阈值并允许系统通知。超过阈值只提醒一次，回落到阈值或以下后才会重新触发。
-
-提醒默认关闭。CPU、GPU 和内存占用率的默认阈值为 90%，系统功耗为 30 W。菜单栏隐藏时暂停采样和判断。横幅还受 macOS 通知设置和专注模式影响。
+提醒默认关闭。CPU 温度默认阈值为 40°C，CPU、GPU 和内存占用率为 90%，系统功耗为 30 W。显示和提醒共用监控刷新间隔。即使关闭菜单栏显示或进入全屏，仍会采样已开启提醒的指标。锁屏或睡眠时暂停。横幅还受 macOS 通知设置和专注模式影响。
 
 ### 双时区时钟
 
@@ -283,11 +281,15 @@ Minimix 在本机处理数据，无需联网，不安装后台辅助服务。设
 需要 Xcode 或 Command Line Tools。可用 `xcode-select --install` 安装命令行工具。项目使用 Swift、AppKit 和 IOKit，无需第三方依赖。
 
 ```bash
-bash build.sh
+bash build.sh --release
 bash package-dmg.sh
 ```
 
-构建脚本生成图标、编译、临时签名并自检，成功后正常退出旧进程，启动 `build/Minimix.app`。打包脚本生成 `build/Minimix-<版本号>.dmg`，只读挂载并核对文件、签名及自检结果。
+本地开发运行 `bash build.sh`。默认使用临时签名。若要固定开发证书，从 `security find-identity -v -p codesigning` 中找到 Apple Development 对应的指纹，执行 `git config --local minimix.developmentIdentity <证书指纹>`。配置只保留在本机仓库，证书不可用时构建会停止。更换签名后可能需要重新授权。
+
+开发构建通过签名校验和自检后，正常退出旧进程并启动 `build/Minimix.app`。日常使用和手动验收直接用这个版本。若已将它设为登录项，清理缓存时请保留该应用。
+
+发布构建使用 `--release`，将临时签名的应用和图标单独放在 `build/release/`。自检完成后脚本退出，开发版文件和运行中的进程保持不变。打包脚本只接受 `build/release/Minimix.app`，生成 `build/Minimix-<版本号>.dmg` 时只读挂载并核对文件、签名和自检结果。
 
 版本号统一读取 `Resources/Info.plist` 中的 `CFBundleShortVersionString`。主窗口和“关于 Minimix”显示版本号与构建时间。重新构建后，登录启动可能需要在系统设置中重新批准。
 
@@ -327,7 +329,7 @@ bash package-dmg.sh
 | `Sources/AboutWindow.swift` | “关于 Minimix”窗口 |
 | `Resources/` | 应用图标原图与 `Info.plist` |
 | `Assets/Screenshots/` | 本文使用的截图 |
-| `build.sh` | 构建、签名、自检并重启应用 |
+| `build.sh` | 构建、签名和自检，仅开发构建重启应用 |
 | `package-dmg.sh` | 打包并校验带版本号的 DMG |
 | `Tests/run.sh` | 使用独立偏好执行界面与生命周期回归 |
 | `Tests/measure.sh` | 测量典型场景的 CPU、物理内存和唤醒次数 |

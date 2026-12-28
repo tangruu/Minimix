@@ -177,7 +177,7 @@ import Cocoa
     private static func alerts() {
         var grant = false
         let view = MonitorSettingsView { $0(grant) }
-        check(!view.alertChecks[0].isEnabled && !view.thresholds[0].isEnabled)
+        check(view.alertChecks.allSatisfy(\.isEnabled) && view.thresholds.allSatisfy(\.isEnabled))
         toggle(view.monitoring, true)
         toggle(view.readoutChecks[0], true)
         view.setFrameSize(NSSize(width: 590, height: 640))
@@ -229,7 +229,7 @@ import Cocoa
         toggle(view.readoutChecks[0], false)
         sample(35)
         sample(55)
-        check(events.count == 3)
+        check(events.count == 4 && events.last == .temperature)
         toggle(view.alertChecks[0], false)
         check(!metric.enabled)
         snapshot.cpu = .init(user: 0.5, system: 0.25)
@@ -244,14 +244,33 @@ import Cocoa
         snapshot.cpu = .init(user: 0.8, system: 0.1)
         snapshot.gpu = .init(device: 0.91, renderer: 0, tiler: 0)
         sample(nil)
-        check(events.count == 4 && events.last == .gpu)
+        check(events.count == 5 && events.last == .gpu)
         snapshot.cpu = .init(user: 0.91, system: 0)
         sample(nil)
-        check(events.count == 5 && events.last == .cpu)
+        check(events.count == 6 && events.last == .cpu)
         toggle(view.alertChecks[1], false)
         toggle(view.alertChecks[2], false)
         toggle(view.readoutChecks[2], false)
         toggle(view.readoutChecks[1], false)
+        let bar = BarReadout.shared
+        check(!BarReadout.enabled && !Setting.barMemory.enabled)
+        toggle(view.alertChecks[3], true)
+        check(bar.running && bar.sampledParts == [.memory] && view.interval.isEnabled)
+        check(bar.items[.barMemory]?.isVisible != true)
+        snapshot.memoryUsed = snapshot.memoryTotal * 0.95
+        sample(nil)
+        check(events.last == .memory)
+        toggle(view.monitoring, true)
+        check(!Setting.barMemory.enabled && bar.sampledParts.contains(.memory))
+        toggle(view.monitoring, false)
+        check(bar.sampledParts == [.memory])
+        SessionActivity.shared.handle(SessionActivity.locked)
+        check(!bar.running && bar.sampledParts.isEmpty)
+        SessionActivity.shared.handle(SessionActivity.unlocked)
+        check(bar.running && bar.sampledParts == [.memory])
+        toggle(view.alertChecks[3], false)
+        check(!bar.running && !view.interval.isEnabled)
+        Setting.barCPU.set(false)
         prefs.removeObject(forKey: "MenuBarMonitoring")
         BarReadout.shared.update()
         print("PASS thresholds, permission denial, units, repeated samples, recovery and disabled alerts")
@@ -502,11 +521,12 @@ import Cocoa
     }
 
     private static func monitorPage(_ view: MonitorSettingsView) async {
-        check(view.monitorPreview.isHidden && !Setting.clock.enabled)
+        check(!Setting.clock.enabled && view.monitoring.state == .off)
+        let originalFrame = view.interval.superview!.frame
         toggle(view.monitoring, true)
-        check(Setting.barCPU.enabled && !view.monitorPreview.isHidden && !item.isVisible)
+        check(Setting.barCPU.enabled && !item.isVisible)
         let card = view.interval.superview!
-        check(view.monitorPreview.frame.minY - card.frame.maxY == 16)
+        check(card.frame == originalFrame)
         func set(_ setting: Setting, _ on: Bool) {
             toggle(view.readoutChecks[BarReadout.readouts.firstIndex { $0.setting == setting }!], on)
         }
@@ -528,10 +548,10 @@ import Cocoa
         set(.barCPU, true)
         set(.barMouse, false)
         check(!view.interval.isHidden && view.interval.isEnabled && view.automaticInterval.isHidden)
-        print("PASS preview position, collapse and automatic intervals")
+        print("PASS fixed monitor layout and automatic intervals")
         toggle(view.monitoring, false)
-        check(Setting.barCPU.enabled && view.monitorPreview.isHidden && !BarReadout.shared.running)
-        check(card.frame.maxY == view.monitorPreview.frame.maxY)
+        check(Setting.barCPU.enabled && !BarReadout.shared.running)
+        check(card.frame == originalFrame)
         check(item.isVisible && view.readoutChecks.allSatisfy { !$0.isEnabled })
         toggle(view.monitoring, true)
         for (button, readout) in zip(view.readoutChecks, BarReadout.readouts) {
@@ -544,11 +564,11 @@ import Cocoa
               BarReadout.shared.items.values.map { $0.button?.window?.occlusionState.rawValue ?? 0 })
         check(view.interval.isEnabled && BarReadout.shared.running)
         toggle(view.monitoring, false)
-        check(view.monitorPreview.isHidden && !Setting.clock.enabled && !BarReadout.shared.running)
+        check(!Setting.clock.enabled && !BarReadout.shared.running)
         check(BarReadout.shared.items.values.allSatisfy { !$0.isVisible })
         toggle(view.monitoring, true)
         check(BarReadout.shared.items.values.allSatisfy { $0.isVisible })
-        print("PASS independent switches, previews and retained readouts")
+        print("PASS independent switches and retained readouts")
         await wait(0.4)
         for _ in 0..<20 where !BarReadout.shared.running { await wait(0.1) }
         check(BarReadout.intervals.first == 1 && view.interval.itemTitles.first == "1 秒")
@@ -560,7 +580,7 @@ import Cocoa
         check(!item.isVisible && BarReadout.shared.running)
         for button in view.readoutChecks { toggle(button, false) }
         check(!BarReadout.shared.running && !view.interval.isEnabled && item.isVisible)
-        check(view.monitoring.state == .off && view.monitorPreview.isHidden)
+        check(view.monitoring.state == .off)
     }
 
     private static func general(_ view: GeneralView) {
@@ -718,7 +738,7 @@ import Cocoa
             c.select(.clock)
             check(c.clockSettings!.clockPreview.isHidden && c.monitorSettings == nil)
             c.select(.monitor)
-            check(c.monitorSettings!.monitorPreview.isHidden && c.clockSettings == nil)
+            check(c.monitorSettings != nil && c.clockSettings == nil)
         }
         c.select(.clock)
         toggle(c.clockSettings!.clock, true)

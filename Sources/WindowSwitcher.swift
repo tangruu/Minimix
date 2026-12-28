@@ -15,6 +15,20 @@ private struct WindowTarget {
 
     var name: String { app.localizedName ?? app.bundleIdentifier ?? "应用" }
 
+    // Strip only a matching app suffix. Keep separators within page and document titles.
+    func caption(appName: String) -> String {
+        let text = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return appName }
+        if let suffix = text.range(of: appName, options: [.backwards, .anchored, .caseInsensitive]) {
+            let prefix = text[..<suffix.lowerBound]
+            for separator in [" - ", " – ", " — ", " | ", " · "] where prefix.hasSuffix(separator) {
+                let page = prefix.dropLast(separator.count).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !page.isEmpty { return page }
+            }
+        }
+        return text
+    }
+
     func activate() {
         if let local {
             if local.isMiniaturized { local.deminiaturize(nil) }
@@ -338,7 +352,6 @@ private final class WindowListPanel: NSPanel {
     private var tiles: [Tile] = []
     private var page = -1
     private var previews: Task<Void, Never>?
-    private let counter = NSTextField(labelWithString: "")
     private let area: NSRect
     private let appsOnly: Bool
 
@@ -374,11 +387,6 @@ private final class WindowListPanel: NSPanel {
             cardColor = base.withAlphaComponent(base.alphaComponent * (0.3 + 0.7 * min(1, opacity / 0.4)))
         }
         surface.addSubview(tint)
-        counter.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
-        counter.lineBreakMode = .byTruncatingMiddle
-        counter.textColor = .labelColor
-        counter.alignment = .center
-        surface.addSubview(counter)
     }
 
     // Install blur after the panel has a real frame and window number. A popover
@@ -423,11 +431,10 @@ private final class WindowListPanel: NSPanel {
             columns = appsOnly ? min(count, maxColumns) : (count + rows - 1) / rows
             let gridWidth = CGFloat(columns) * (width + gap) - gap
             let w = gridWidth + 2 * inset
-            let h = CGFloat(rows) * (height + gap) - gap + inset + 37
+            let h = CGFloat(rows) * (height + gap) - gap + 2 * inset
             setFrame(NSRect(x: area.midX - w/2, y: area.midY - h/2, width: w, height: h).integral, display: false)
             if firstPage { installBlur() }
             invalidateShadow()
-            counter.frame = NSRect(x: inset, y: 10, width: w - 2 * inset, height: 17)
             var jobs: [(CGWindowID, pid_t, Int)] = []
             for offset in 0..<count {
                 let row = offset / columns
@@ -450,9 +457,6 @@ private final class WindowListPanel: NSPanel {
             }
         }
         for tile in tiles { tile.isCurrentChoice = tile.tag == selection }
-        let mode = appsOnly ? "应用模式  ·  " : "窗口模式  ·  "
-        counter.stringValue = mode + "\(selection + 1) / \(list.count)"
-        counter.toolTip = appsOnly ? "按应用切换。允许辅助功能后，可选择同一应用的不同窗口。" : "可单独选择同一应用的不同窗口。"
         NSAccessibility.post(element: tiles[selection - start], notification: .focusedUIElementChanged)
     }
 
@@ -529,19 +533,28 @@ private final class WindowListPanel: NSPanel {
             layer?.cornerRadius = 12
             layer?.cornerCurve = .continuous
             layer?.backgroundColor = cardColor.cgColor
-            let name = window.title.isEmpty ? window.name : window.title
+            let appName = window.name
+            let caption = window.caption(appName: appName)
+            let status = window.minimized ? "已最小化 · " : ""
             picture.imageScaling = .scaleProportionallyUpOrDown
             picture.image = window.app.icon
             addSubview(picture)
-            label.stringValue = (window.minimized ? "已最小化 · " : "") + name
+            label.stringValue = status + caption
             label.font = .systemFont(ofSize: frame.width < 120 ? 12 : 13, weight: .medium)
-            label.lineBreakMode = .byTruncatingMiddle
+            label.lineBreakMode = .byTruncatingTail
             label.alignment = .center
             label.frame = NSRect(x: 5, y: frame.height - 29, width: frame.width - 10, height: 18)
             addSubview(label)
             let size = option.iconSide
             picture.frame = NSRect(x: floor((frame.width - size)/2), y: floor((frame.height - 30 - size)/2), width: size, height: size)
-            toolTip = window.name == label.stringValue ? window.name : window.name + " · " + label.stringValue
+            let fullTitle = window.title.trimmingCharacters(in: .whitespacesAndNewlines)
+            if fullTitle.isEmpty || fullTitle == appName {
+                toolTip = status + appName
+            } else if caption != fullTitle {
+                toolTip = status + fullTitle
+            } else {
+                toolTip = status + appName + " · " + fullTitle
+            }
             setAccessibilityLabel(toolTip)
         }
         required init?(coder: NSCoder) { fatalError() }

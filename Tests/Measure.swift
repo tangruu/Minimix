@@ -111,6 +111,12 @@ import Cocoa
                     try await Task.sleep(for: .seconds(5))
                     controller.window?.performClose(nil)
                 }
+            case "memory1", "memory3", "memory10":
+                BarReadout.enabled = false
+                BarReadout.interval = Int(mode.dropFirst(6))!
+                AlertMetric.memory.threshold = 99
+                AlertMetric.memory.enabled = true
+                bar.update()
             case "idle": break
             default: fatalError("Unknown measurement scenario")
             }
@@ -145,7 +151,11 @@ import Cocoa
             case "dashboard", "power": valid = delta >= 57
             case "devices": valid = delta >= 10 && appDelegate.controller?.devices?.refreshing == true
             case "input": valid = inputManager.watching
-            case "idle": valid = !bar.running && clockTimer == nil
+            case "memory1", "memory3", "memory10":
+                valid = !bar.isShown && bar.items.isEmpty && bar.running && bar.sampledParts == [.memory] &&
+                    clockTimer == nil && appDelegate.controller == nil && !panel.isOpen &&
+                    abs(Double(delta) - seconds / Double(BarReadout.interval)) <= 1.5
+            case "idle": valid = !bar.running && clockTimer == nil && !bar.isShown
             default: valid = bar.running && delta >= max(1, Int(seconds) / BarReadout.interval - 1)
             }
             print(mode, valid ? "PASS" : "INVALID", String(format: "%.2f s %.4f%% %.2f MB", seconds, cpu, Double(end.usage.ri_phys_footprint) / 1e6),

@@ -13,7 +13,8 @@ enum AlertMetric: String, CaseIterable {
         case .power: return .barPower
         }
     }
-    var title: String { BarReadout.readouts.first { $0.setting == setting }!.title }
+    var readout: BarReadout.Readout { BarReadout.readouts.first { $0.setting == setting }! }
+    var title: String { readout.title }
     var fahrenheit: Bool { self == .temperature && prefs.integer(forKey: Temperature.key) == 1 }
     var unit: String {
         switch self {
@@ -66,15 +67,15 @@ enum AlertMetric: String, CaseIterable {
 final class MonitorAlerts: NSObject, UNUserNotificationCenterDelegate {
     static let shared = MonitorAlerts()
     private var limits: [AlertMetric: Double] = [:]
+    private(set) var parts = Set<SystemStats.Part>()
     private var exceeded = Set<AlertMetric>()
 
     func configure() {
         var active: [AlertMetric: Double] = [:]
-        if BarReadout.enabled {
-            for metric in AlertMetric.allCases where metric.enabled && metric.setting.enabled {
-                active[metric] = metric.limit
-            }
+        for metric in AlertMetric.allCases where metric.enabled {
+            active[metric] = metric.limit
         }
+        parts = Set(active.keys.compactMap { $0.readout.part })
         exceeded = exceeded.filter { active[$0] == limits[$0] }
         limits = active
         if !active.isEmpty { UNUserNotificationCenter.current().delegate = self }

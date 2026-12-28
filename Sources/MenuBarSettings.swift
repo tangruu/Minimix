@@ -172,19 +172,16 @@ final class ClockSettingsView: MenuBarPage {
 
 final class MonitorSettingsView: MenuBarPage {
     let monitoring = NSSwitch(), interval = NSPopUpButton()
-    let monitorPreview = NSView()
     private(set) var readoutChecks: [NSButton] = []
     private weak var intervalLabel: NSTextField?
     let automaticInterval = NSTextField(labelWithString: "")
     private weak var intervalNote: NSTextField?
-    private let preview = NSStackView()
-    private var shown: [String] = []
 
     private(set) var alertChecks: [NSButton] = []
     private(set) var thresholds: [NSTextField] = []
     private var steppers: [NSStepper] = []
     private let alertNote = NSTextField(labelWithString: "")
-    private let alertHelp = "仅检查上方已勾选的读数。超标时提醒一次，恢复后再次超标才会提醒。"
+    private let alertHelp = "提醒独立于菜单栏显示。超标时提醒一次，恢复后再次超标才会提醒。"
     private let requestAlerts: (@escaping (Bool) -> Void) -> Void
 
     init(requestAlerts: @escaping (@escaping (Bool) -> Void) -> Void = { complete in
@@ -197,15 +194,10 @@ final class MonitorSettingsView: MenuBarPage {
         monitoring.target = self
         monitoring.action = #selector(changeMonitoring)
         _ = card(NSRect(x: 26, y: 344, width: 628, height: 188), in: settings)
-        preview.orientation = .horizontal
-        preview.spacing = 6
-        preview.alignment = .centerY
-        previewRow(monitorPreview, preview, "性能监控")
         let note = label("", 32, 314, 616, 12, .regular, .secondaryLabelColor)
         note.autoresizingMask = [.width, .minYMargin]
         settings.addSubview(note)
         intervalNote = note
-        settings.addSubview(label("按住 ⌘ 可单独拖动菜单栏项目。空间不足时，系统会隐藏靠左的项目。", 32, 290, 520, 11, .regular, .secondaryLabelColor))
         for (index, readout) in BarReadout.readouts.enumerated() {
             let check = NSButton(checkboxWithTitle: readout.title, target: self, action: #selector(changeReadout(_:)))
             if readout.setting == .barFan { check.toolTip = SystemStats.fanlessAir ? "此 Mac 无风扇" : "显示风扇转速，单位为 RPM" }
@@ -220,7 +212,7 @@ final class MonitorSettingsView: MenuBarPage {
         interval.selectItem(at: BarReadout.intervals.firstIndex(of: BarReadout.interval)!)
         interval.target = self
         interval.action = #selector(changeInterval)
-        intervalLabel = row(3, 532, "菜单栏刷新间隔", interval, 100)
+        intervalLabel = row(3, 532, "监控刷新间隔", interval, 100)
         automaticInterval.frame = NSRect(x: 408, y: 359, width: 230, height: 20)
         automaticInterval.alignment = .right
         automaticInterval.autoresizingMask = [.minXMargin, .minYMargin]
@@ -231,15 +223,15 @@ final class MonitorSettingsView: MenuBarPage {
     required init?(coder: NSCoder) { fatalError() }
 
     private func buildAlerts() {
-        settings.addSubview(label("超标提醒", 32, 259, 150, 13, .semibold))
-        _ = card(NSRect(x: 26, y: 52, width: 628, height: 200), in: settings)
+        settings.addSubview(label("超标提醒", 32, 283, 150, 13, .semibold))
+        _ = card(NSRect(x: 26, y: 76, width: 628, height: 200), in: settings)
         for (index, metric) in AlertMetric.allCases.enumerated() {
-            let y = 232 - CGFloat(index) * 40
+            let y = 256 - CGFloat(index) * 40
             let check = NSButton(checkboxWithTitle: metric.title, target: self, action: #selector(changeAlert(_:)))
             check.setAccessibilityLabel(metric.title + "超标提醒")
             check.frame = NSRect(x: 42, y: y - 11, width: 200, height: 22)
             check.autoresizingMask = [.minYMargin]
-            check.toolTip = "请先在上方勾选" + metric.title
+            check.toolTip = "即使菜单栏不显示，也会检查" + metric.title
             let field = NSTextField()
             field.alignment = .right
             field.frame = NSRect(x: 500, y: y - 11, width: 68, height: 22)
@@ -267,7 +259,7 @@ final class MonitorSettingsView: MenuBarPage {
             thresholds.append(field)
             steppers.append(step)
         }
-        alertNote.frame = NSRect(x: 32, y: 24, width: 616, height: 19)
+        alertNote.frame = NSRect(x: 32, y: 48, width: 616, height: 19)
         alertNote.font = .systemFont(ofSize: 12)
         alertNote.autoresizingMask = [.width, .minYMargin]
         alertNote.lineBreakMode = .byTruncatingTail
@@ -283,11 +275,7 @@ final class MonitorSettingsView: MenuBarPage {
 
     private func syncAlerts() {
         for (i, metric) in AlertMetric.allCases.enumerated() {
-            let active = BarReadout.enabled && metric.setting.enabled
             alertChecks[i].state = metric.enabled ? .on : .off
-            alertChecks[i].isEnabled = active || metric.enabled
-            thresholds[i].isEnabled = active
-            steppers[i].isEnabled = active
             thresholds[i].integerValue = metric.threshold
             steppers[i].integerValue = metric.threshold
         }
@@ -298,15 +286,16 @@ final class MonitorSettingsView: MenuBarPage {
         showAlertError(nil)
         if sender.state == .off {
             metric.enabled = false
-            MonitorAlerts.shared.configure()
-            syncAlerts()
+            BarReadout.shared.alertsChanged()
+            sync()
             return
         }
         sender.isEnabled = false
-        requestAlerts { [weak self] granted in
+        requestAlerts { [weak self, weak sender] granted in
             metric.enabled = granted
-            MonitorAlerts.shared.configure()
-            self?.syncAlerts()
+            BarReadout.shared.alertsChanged()
+            sender?.isEnabled = true
+            self?.sync()
             if !granted { self?.showAlertError("无法发送通知，请在“系统设置 → 通知 → Minimix”中允许横幅通知。") }
         }
     }
@@ -333,14 +322,15 @@ final class MonitorSettingsView: MenuBarPage {
             check.isEnabled = monitoring.state == .on
         }
         let on = BarReadout.shared.isShown
-        let automatic = on && !BarReadout.shared.usesSelectedInterval
-        interval.isEnabled = on && !automatic
+        let parts = BarReadout.shared.configuredParts
+        let automatic = on && parts.isSubset(of: [.battery, .space])
+        interval.isEnabled = !parts.isSubset(of: [.battery, .space])
         interval.isHidden = automatic
         automaticInterval.isHidden = !automatic
-        intervalLabel?.textColor = on ? .labelColor : .disabledControlTextColor
-        let minute = Setting.barBattery.enabled || Setting.barDisk.enabled
-        let mouse = Setting.barMouse.enabled
-        automaticInterval.stringValue = !BarReadout.shared.needsSampling ? "无需刷新" : minute && mouse ? "自动" : mouse ? "约 5 分钟" : "约 1 分钟"
+        intervalLabel?.textColor = on || interval.isEnabled ? .labelColor : .disabledControlTextColor
+        let minute = on && (Setting.barBattery.enabled || Setting.barDisk.enabled)
+        let mouse = on && Setting.barMouse.enabled
+        automaticInterval.stringValue = parts.isEmpty && !mouse ? "无需刷新" : minute && mouse ? "自动" : mouse ? "约 5 分钟" : "约 1 分钟"
         var notes = [String]()
         if on && Setting.barFan.enabled && SystemStats.fanlessAir { notes.append("此 Mac 无风扇。") }
         if minute {
@@ -348,23 +338,7 @@ final class MonitorSettingsView: MenuBarPage {
             notes.append(names.map(\.title).joined(separator: "和") + "约每分钟更新。")
         }
         if mouse { notes.append("鼠标电量约每 5 分钟更新。") }
-        intervalNote?.stringValue = notes.isEmpty ? "菜单栏隐藏或屏幕睡眠时暂停刷新。" : notes.joined()
-        updatePreview()
-    }
-    func updatePreview() {
-        let readouts = BarReadout.shared
-        showPreview(monitorPreview, enabled: readouts.isShown)
-        let active = monitorPreview.isHidden ? [] : BarReadout.readouts.filter(\.setting.enabled)
-        let new = active.map { $0.name + readouts.value($0.setting) }
-        guard new != shown else { return }
-        shown = new
-        preview.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        for entry in active {
-            let view = NSImageView(image: readouts.image(entry))
-            view.setAccessibilityLabel(entry.title + " " + readouts.value(entry.setting))
-            view.contentTintColor = .labelColor
-            preview.addArrangedSubview(view)
-        }
+        intervalNote?.stringValue = notes.isEmpty ? "锁屏或睡眠时暂停监控。" : notes.joined()
     }
 
     @objc private func changeMonitoring() {
